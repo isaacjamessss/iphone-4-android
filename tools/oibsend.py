@@ -13,6 +13,7 @@ Usage:
   oibsend.py cmd TEXT         send one console command
   oibsend.py console          attach and print ACM console output
 """
+import os
 import sys
 import threading
 import time
@@ -23,6 +24,15 @@ import usb.util
 VID, PID = 0x0525, 0x1280
 EP_OUT, EP_IN = 0x02, 0x81
 CHUNK = 0x4000
+# OIB_FAST=1: openiboot-fast.img3 (fsendfile = USB DMA straight into the
+# destination, 64 KB per transfer) + 1 MB host writes.
+FAST = os.environ.get("OIB_FAST", "") not in ("", "0")
+if FAST:
+    CHUNK = 1 << 20
+# OIB_BIG=1: openiboot-big.img3 (stock sendfile, 64 KB receives; see
+# tools/oib-bigrecv-patch.py) -> big host writes too.
+if os.environ.get("OIB_BIG", "") not in ("", "0"):
+    CHUNK = 1 << 20
 
 
 class OIB:
@@ -41,12 +51,16 @@ class OIB:
         except Exception:
             pass
         self._stop = threading.Event()
+        self._pause = threading.Event()  # set = drain thread idle (bulk upload in flight)
         self.log = ""
         if drain:
             threading.Thread(target=self._drain, daemon=True).start()
 
     def _drain(self):
         while not self._stop.is_set():
+            if self._pause.is_set():
+                time.sleep(0.05)
+                continue
             try:
                 data = self.dev.read(EP_IN, 4096, timeout=500)
                 txt = data.tobytes().decode(errors="replace")
@@ -113,8 +127,11 @@ class OIB:
     def _up_once(self, path, addr, data):
         self.log = ""
         print("uploading %s (%d bytes) -> 0x%x" % (path, len(data), addr))
-        self.write(b"sendfile 0x%x %d\n" % (addr, len(data)))
+        self.write(b"%s 0x%x %d\n" % (b"fsendfile" if FAST else b"sendfile", addr, len(data)))
         time.sleep(0.1)
+        t0 = time.time(); c0 = time.process_time()
+        if os.environ.get("OIB_PAUSE_DRAIN", "1") != "0":
+            self._pause.set()
         sent = 0
         while sent < len(data):
             n = min(CHUNK, len(data) - sent)
@@ -122,7 +139,10 @@ class OIB:
             sent += n
             if sent % (4 << 20) < CHUNK:
                 print("  %d / %d" % (sent, len(data)), flush=True)
-        print("done: %d bytes at 0x%x" % (len(data), addr))
+        self._pause.clear()
+        dt = max(time.time() - t0, 1e-6)
+        print("done: %d bytes at 0x%x in %.1f s (%.0f KB/s, host cpu %.1f s)" % (
+            len(data), addr, dt, len(data) / 1024 / dt, time.process_time() - c0))
 
     def close(self):
         self._stop.set()

@@ -33,6 +33,9 @@ if os.environ.get("T4_INITRD"):
     _d = open(os.environ["T4_INITRD"], "rb").read()
     INITRD_SIZE = len(_d)
     RD_KB = (len(_gz.decompress(_d)) + 1023) // 1024
+# T4_MEM_MB=512: iPhone 4 has 512 MB (DRAM 0x40000000, mirrored at phys 0; verified
+# 0x18000000 != 0x08000000 and == 0x58000000). Default 256 = iPod touch 4 (T4 origin).
+MEM_SIZE = int(os.environ.get("T4_MEM_MB", "256")) << 20
 MACHINE = 3564
 FB = 0x0F700000
 FB_FILL_END = 0x0FA00000
@@ -53,7 +56,7 @@ def build():
     cl_pad = cl + b"\x00" * ((-len(cl)) % 4)
     atags = b"".join([
         w(5, 0x54410001, 1, 0x1000, 0),
-        w(4, 0x54410002, 0x10000000, 0),
+        w(4, 0x54410002, MEM_SIZE, 0),
         w(5, 0x54410004, 0, RD_KB, 0),
         w(4, 0x54420005, INITRD, INITRD_SIZE),
         w(len(cl_pad) // 4 + 2, 0x54410009), cl_pad,

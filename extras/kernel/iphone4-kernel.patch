@@ -1,0 +1,2462 @@
+diff --git a/arch/arm/include/asm/tls.h b/arch/arm/include/asm/tls.h
+index 60843eb0..5c87385d 100644
+--- a/arch/arm/include/asm/tls.h
++++ b/arch/arm/include/asm/tls.h
+@@ -1,12 +1,27 @@
+ #ifndef __ASMARM_TLS_H
+ #define __ASMARM_TLS_H
+ 
++/*
++ * T4 (Android 2.3 on A4): the original Gingerbread libc (__libc_preinit)
++ * loads the TLS pointer directly from 0xffff0ff0, but a CPU_32v6K kernel
++ * only updates TPIDRURO. Mirror the value into the vectors page too.
++ */
++#if defined(CONFIG_T4_ANDROID_RAM) && !defined(CONFIG_SMP)
++#define T4_TLS_MIRROR 1
++#endif
++
+ #ifdef __ASSEMBLY__
+ 	.macro set_tls_none, tp, tmp1, tmp2
+ 	.endm
+ 
+ 	.macro set_tls_v6k, tp, tmp1, tmp2
+ 	mcr	p15, 0, \tp, c13, c0, 3		@ set TLS register
++#ifdef T4_TLS_MIRROR
++	ldr	\tmp1, =vectors_page		@ T4: legacy libc reads 0xffff0ff0
++	ldr	\tmp1, [\tmp1]
++	str	\tp, [\tmp1, #0xff0]
++	dsb
++#endif
+ 	.endm
+ 
+ 	.macro set_tls_v6, tp, tmp1, tmp2
+diff --git a/arch/arm/kernel/traps.c b/arch/arm/kernel/traps.c
+index 56b27153..c50c4d82 100644
+--- a/arch/arm/kernel/traps.c
++++ b/arch/arm/kernel/traps.c
+@@ -523,6 +523,10 @@ asmlinkage int arm_syscall(int no, struct pt_regs *regs)
+ 		if (has_tls_reg) {
+ 			asm ("mcr p15, 0, %0, c13, c0, 3"
+ 				: : "r" (regs->ARM_r0));
++#ifdef T4_TLS_MIRROR
++			*(unsigned int *)(vectors_page + 0xff0) = regs->ARM_r0;
++			dsb();
++#endif
+ 		} else {
+ 			/*
+ 			 * User space must never try to access this directly.
+diff --git a/arch/arm/lib/memset.S b/arch/arm/lib/memset.S
+index 650d5923..631a8ecd 100644
+--- a/arch/arm/lib/memset.S
++++ b/arch/arm/lib/memset.S
+@@ -28,7 +28,18 @@
+  * memset again.
+  */
+ 
++/*
++ * T4: the body below advances r0; the C ABI requires memset to return
++ * the original destination, so wrap it.
++ */
+ ENTRY(memset)
++	stmfd	sp!, {r0, lr}
++	and	r1, r1, #255
++	bl	__t4_memset_body
++	ldmfd	sp!, {r0, pc}
++ENDPROC(memset)
++
++__t4_memset_body:
+ 	ands	r3, r0, #3		@ 1 unaligned?
+ 	bne	1b			@ 1
+ /*
+@@ -124,4 +135,4 @@ ENTRY(memset)
+ 	tst	r2, #1
+ 	strneb	r1, [r0], #1
+ 	mov	pc, lr
+-ENDPROC(memset)
++ENDPROC(__t4_memset_body)
+diff --git a/arch/arm/mach-s5l8930/Kconfig b/arch/arm/mach-s5l8930/Kconfig
+index 10b1fdb3..746886ef 100644
+--- a/arch/arm/mach-s5l8930/Kconfig
++++ b/arch/arm/mach-s5l8930/Kconfig
+@@ -20,6 +20,18 @@ config CPU_S5L8930
+ 	help
+ 	  Enable S5L8930 CPU support
+ 
++config T4_ANDROID_RAM
++	bool "T4 Android 2.3 RAM runtime fixes"
++	default y if MACH_IPOD_TOUCH_4G
++	help
++	  Fixes from the touch4-idroid T4 kernel for running the original
++	  Android 2.3 userspace from RAM: TLS mirror at 0xffff0ff0, early
++	  noalign, NAND kept off, inherited-display framebuffer (t4fb),
++	  GPIO button input (t4-ram-keys).
++	select FB_CFB_FILLRECT if FB
++	select FB_CFB_COPYAREA if FB
++	select FB_CFB_IMAGEBLIT if FB
++
+ config MACH_IPHONE_4
+ 	bool "iPhone 4"
+ 	select CPU_S5L8930
+diff --git a/arch/arm/mach-s5l8930/Makefile b/arch/arm/mach-s5l8930/Makefile
+index 9020aad6..3d6103b5 100644
+--- a/arch/arm/mach-s5l8930/Makefile
++++ b/arch/arm/mach-s5l8930/Makefile
+@@ -10,3 +10,13 @@ obj-$(CONFIG_MACH_IPHONE_4)			+= mach-iphone4.o
+ obj-$(CONFIG_MACH_IPOD_TOUCH_4G)		+= mach-ipodtouch4g.o
+ obj-$(CONFIG_MACH_IPAD_1G)			+= mach-ipad1g.o
+ obj-$(CONFIG_MACH_APPLETV_2G)			+= mach-appletv2g.o
++
++obj-$(CONFIG_MACH_IPOD_TOUCH_4G) += t4-ramfb.o
++
++# T4 Android RAM runtime (rewritten from touch4-idroid)
++obj-$(CONFIG_T4_ANDROID_RAM) += t4-keys.o
++ifeq ($(CONFIG_FB),y)
++obj-$(CONFIG_T4_ANDROID_RAM) += t4-android-fb.o
++endif
++obj-$(CONFIG_USB_GADGET_S3C_HSOTG) += a4-usb-glue.o
++obj-$(CONFIG_MMC_SDHCI_PLTFM) += a4-sdio.o
+diff --git a/arch/arm/mach-s5l8930/a4-usb-glue.c b/arch/arm/mach-s5l8930/a4-usb-glue.c
+new file mode 100644
+index 00000000..5dea0d03
+--- /dev/null
++++ b/arch/arm/mach-s5l8930/a4-usb-glue.c
+@@ -0,0 +1,141 @@
++/*
++ * A4 (S5L8930) USB OTG glue for the s3c-hsotg gadget driver: Apple's PHY
++ * bring-up, post-reset settle time and soft connect.
++ *
++ * Rewritten from the touch4-idroid T4 kernel (Peterdobby) behaviour
++ * (a4_usb_hw_init / _hw_exit / _post_reset / _pullup).
++ */
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/device.h>
++#include <linux/delay.h>
++#include <linux/clk.h>
++#include <linux/io.h>
++#include <linux/err.h>
++#include <mach/map.h>
++#include <plat/udc-hs.h>
++
++/* Synopsys OTG core registers used here */
++#define GOTGCTL		0x000
++#define GOTGINT		0x004
++#define GAHBCFG		0x008
++#define GINTSTS		0x014
++#define GINTMSK		0x018
++#define GSNPSID		0x040
++#define GHWCFG1		0x044
++#define GHWCFG2		0x048
++#define GHWCFG3		0x04C
++#define GHWCFG4		0x050
++#define DCTL		0x804
++#define DIEPMSK		0x810
++#define DOEPMSK		0x814
++#define DAINTMSK	0x81C
++#define PCGCCTL		0xE00
++
++#define DCTL_SFTDISCON	(1 << 1)
++
++/* Apple USB PHY (S3C_VA_USB_HSPHY, PA 0x86000000) */
++#define PHY_PWR		0x00
++#define PHY_CLK		0x04
++#define PHY_RSTCON	0x08
++#define PHY_1C		0x1C
++#define PHY_44		0x44
++#define PHY_60		0x60
++
++#define PHY(off)	(S3C_VA_USB_HSPHY + (off))
++
++static int a4_usb_phy_init(struct device *dev, void __iomem *regs)
++{
++	struct clk *ref;
++	unsigned long rate;
++	u32 clksel, id, cfg3;
++
++	ref = clk_get(dev, "xusbxti");
++	if (IS_ERR(ref))
++		return PTR_ERR(ref);
++	rate = clk_get_rate(ref);
++	clk_put(ref);
++	switch (rate) {
++	case 12000000: clksel = 0; break;
++	case 24000000: clksel = 1; break;
++	case 48000000: clksel = 2; break;
++	default:
++		dev_err(dev, "USB ref clock %lu Hz unsupported\n", rate);
++		return -EINVAL;
++	}
++	dev_info(dev, "USB_LNX_01 clock on gate18=%08x gate1d=%08x ref=%lu\n",
++		 __raw_readl(VA_PMGR0 + 0x1070), __raw_readl(VA_PMGR0 + 0x1084), rate);
++	mdelay(10);
++
++	/* ungate the core clock, keep the host from seeing us yet */
++	writel(readl(regs + PCGCCTL) & ~3, regs + PCGCCTL);
++	udelay(100);
++	writel(readl(regs + DCTL) | DCTL_SFTDISCON, regs + DCTL);
++	mdelay(4);
++
++	/* PHY power-up (values from iBoot/openiboot) */
++	writel(0x200, PHY(PHY_60));
++	writel(6, PHY(PHY_PWR));
++	writel(6, PHY(PHY_1C));
++	writel(0x733, PHY(PHY_44));
++	udelay(10);
++	dev_info(dev, "USB_LNX_02 PHY power=%08x\n", readl(PHY(PHY_PWR)));
++
++	writel((readl(PHY(PHY_CLK)) & ~3) | clksel, PHY(PHY_CLK));
++	writel(readl(PHY(PHY_RSTCON)) | 1, PHY(PHY_RSTCON));
++	udelay(20);
++	writel(readl(PHY(PHY_RSTCON)) & ~1, PHY(PHY_RSTCON));
++	mdelay(1);
++	dev_info(dev, "USB_LNX_03 PHY reset done CLK=%08x RST=%08x\n",
++		 readl(PHY(PHY_CLK)), readl(PHY(PHY_RSTCON)));
++
++	id = readl(regs + GSNPSID);
++	cfg3 = readl(regs + GHWCFG3);
++	dev_info(dev, "USB_LNX_ID GSNPSID=%08x HWCFG=%08x/%08x/%08x/%08x\n",
++		 id, readl(regs + GHWCFG1), readl(regs + GHWCFG2), cfg3,
++		 readl(regs + GHWCFG4));
++	if (id == 0 || id >= 0xfffffffd || id == 0x0bad0add ||
++	    cfg3 == 0 || cfg3 == 0x0bad0add)
++		return -ENODEV;
++
++	/* everything masked and acknowledged */
++	writel(0, regs + GAHBCFG);
++	writel(0, regs + GINTMSK);
++	writel(0, regs + DIEPMSK);
++	writel(0, regs + DOEPMSK);
++	writel(0, regs + DAINTMSK);
++	writel(0xffffffff, regs + GOTGINT);
++	writel(0xffffffff, regs + GINTSTS);
++	return 0;
++}
++
++static void a4_usb_phy_exit(struct device *dev, void __iomem *regs)
++{
++	writel(0, regs + GAHBCFG);
++	writel(0, regs + GINTMSK);
++	writel(readl(regs + DCTL) | DCTL_SFTDISCON, regs + DCTL);
++}
++
++static void a4_usb_post_reset(struct device *dev, void __iomem *regs)
++{
++	mdelay(1);
++}
++
++static void a4_usb_pullup(struct device *dev, void __iomem *regs, int on)
++{
++	if (on) {
++		writel(readl(regs + DCTL) & ~DCTL_SFTDISCON, regs + DCTL);
++		udelay(250);
++		writel(readl(regs + GOTGCTL) | (1 << 1), regs + GOTGCTL);
++	} else {
++		writel(readl(regs + DCTL) | DCTL_SFTDISCON, regs + DCTL);
++	}
++}
++
++struct s3c_hsotg_plat a4_hsotg_pdata = {
++	.phy_init	= a4_usb_phy_init,
++	.post_reset	= a4_usb_post_reset,
++	.pullup		= a4_usb_pullup,
++	.phy_exit	= a4_usb_phy_exit,
++	.dma		= S3C_HSOTG_DMA_NONE,
++};
+diff --git a/arch/arm/mach-s5l8930/clock.c b/arch/arm/mach-s5l8930/clock.c
+index 38a037b5..78baf225 100644
+--- a/arch/arm/mach-s5l8930/clock.c
++++ b/arch/arm/mach-s5l8930/clock.c
+@@ -156,14 +156,34 @@ static void s5l_clock_gate_toggle_idx(int _idx, int _enable)
+ 	uint32_t __iomem *reg = &S5L_CLOCK_GATE[_idx];
+ 	BUG_ON(_idx >= 64);
+ 
++	uint32_t val;
++	int tries;
++
+ 	debug_printk("%s: 0x%p 0x%x %d\n", __func__, reg, _idx, _enable);
+ 
++	/* T4: openiboot's display keeps running on these gates (no display
++	 * driver in Linux) - never switch them off. */
++	if(!_enable && (_idx == 0x0b || _idx == 0x0f || _idx == 0x11 || _idx == 0x12)) {
++		printk(KERN_NOTICE "T4_CLK KEEP_DISPLAY gate=%02x request=OFF\n", _idx);
++		return;
++	}
++
++	printk(KERN_NOTICE "T4_CLK gate=%02x enable=%d BEGIN\n", _idx, _enable);
++	val = readl(reg);
+ 	if(_enable)
+-		writel(readl(reg) | 0xF, reg);
++		val |= 0xF;
+ 	else
+-		writel(readl(reg) &~ 0xF, reg);
+-
+-	while((readl(reg) & 0xF) != ((readl(reg) >> 4) & 0xF));
++		val &= ~0xF;
++	writel(val, reg);
++
++	for(tries = 1000000; tries; tries--) {
++		uint32_t now = readl(reg);
++		if(((now ^ (now >> 4)) & 0xF) == 0) {
++			printk(KERN_NOTICE "T4_CLK gate=%02x RETURNED reg=%08x\n", _idx, now);
++			return;
++		}
++	}
++	panic("T4_CLK gate=%02x TIMEOUT requested=%08x last=%08x", _idx, val, readl(reg));
+ }
+ 
+ static int s5l_clock_gate_toggle(struct clk *_clk, int _enable)
+@@ -178,7 +198,7 @@ static void s5l_clock_gate_reset_idx(int _idx)
+ 	BUG_ON(_idx >= 64);
+ 
+ 	writel((1 << 31) | readl(reg), reg);
+-	udelay(1);
++	udelay(25);
+ 	writel(readl(reg) &~ (1 << 31), reg);
+ }
+ 
+diff --git a/arch/arm/mach-s5l8930/cpu.c b/arch/arm/mach-s5l8930/cpu.c
+index 266e9d97..aaa6f5b4 100644
+--- a/arch/arm/mach-s5l8930/cpu.c
++++ b/arch/arm/mach-s5l8930/cpu.c
+@@ -185,6 +185,10 @@ static struct platform_device cdma_dev = {
+ };
+ 
+ extern struct platform_device s5l8930_spi0;
++#ifdef CONFIG_USB_GADGET_S3C_HSOTG
++#include <plat/udc-hs.h>
++extern struct s3c_hsotg_plat a4_hsotg_pdata;
++#endif
+ extern struct platform_device s5l8930_spi1;
+ 
+ static struct platform_device *s5l8930_devices[] __initdata = {
+@@ -192,7 +196,11 @@ static struct platform_device *s5l8930_devices[] __initdata = {
+ 	//&s5l8930_spi1,
+ 	//&s3c_device_i2c0,
+ 	//&s3c_device_i2c1,
++#ifdef CONFIG_USB_GADGET_S3C_HSOTG
++	&s3c_device_usb_hsotg,
++#else
+ 	//&s3c_device_usb_hsotg,
++#endif
+ 	//&s3c_device_hsmmc0,
+ };
+ 
+@@ -201,6 +209,9 @@ static __init int s5l8930_cpu_init(void)
+ 	s3c_sdhci0_set_platdata(&sdio0_pdata);
+ 	s3c_i2c0_set_platdata(NULL);
+ 	s3c_i2c1_set_platdata(NULL);
++#ifdef CONFIG_USB_GADGET_S3C_HSOTG
++	s3c_device_usb_hsotg.dev.platform_data = &a4_hsotg_pdata;
++#endif
+ 	platform_add_devices(s5l8930_devices, ARRAY_SIZE(s5l8930_devices));
+ 	return 0;
+ }
+diff --git a/arch/arm/mach-s5l8930/dev-h2fmi.c b/arch/arm/mach-s5l8930/dev-h2fmi.c
+index 60c43ddb..b7b87ac7 100644
+--- a/arch/arm/mach-s5l8930/dev-h2fmi.c
++++ b/arch/arm/mach-s5l8930/dev-h2fmi.c
+@@ -135,6 +135,9 @@ int s5l8930_register_h2fmi(void)
+ {
+ 	int ret;
+ 
++#ifdef CONFIG_T4_ANDROID_RAM
++	return 0;
++#endif
+ #ifdef CONFIG_MACH_IPHONE_4
+ 	if(machine_is_iphone_4())
+ 	{
+@@ -182,6 +185,9 @@ int s5l8930_register_h2fmi(void)
+ 
+ int register_vfl(void)
+ {
++#ifdef CONFIG_T4_ANDROID_RAM
++	return 0;
++#endif
+ 	wait_for_device_probe();
+ 	return apple_vfl_register(&vfl, APPLE_VFL_NEW_STYLE);
+ }
+diff --git a/arch/arm/mach-s5l8930/include/mach/entry-macro.S b/arch/arm/mach-s5l8930/include/mach/entry-macro.S
+index b5eed050..6228f5bb 100644
+--- a/arch/arm/mach-s5l8930/include/mach/entry-macro.S
++++ b/arch/arm/mach-s5l8930/include/mach/entry-macro.S
+@@ -24,25 +24,25 @@
+ 	.macro	get_irqnr_and_base, irqnr, irqstat, base, tmp
+ 	@ check the vic0
+ 	mov	\irqnr, #31
+-	ldr	\irqstat, [ \base, # VIC_IRQ_STATUS ]
++	ldr	\irqstat, [\base, #VIC_IRQ_STATUS]
+ 	teq	\irqstat, #0
+ 
+ 	@ otherwise try vic1
+ 	addeq	\tmp, \base, #(VA_VIC1 - VA_VIC0)
+ 	addeq	\irqnr, \irqnr, #32
+-	ldreq	\irqstat, [ \tmp, # VIC_IRQ_STATUS ]
++	ldreq	\irqstat, [\tmp, #VIC_IRQ_STATUS]
+ 	teqeq	\irqstat, #0
+ 
+ 	@ otherwise try vic2
+ 	addeq	\tmp, \base, #(VA_VIC2 - VA_VIC1)
+ 	addeq	\irqnr, \irqnr, #32
+-	ldreq	\irqstat, [ \tmp, # VIC_IRQ_STATUS ]
++	ldreq	\irqstat, [\tmp, #VIC_IRQ_STATUS]
+ 	teqeq	\irqstat, #0
+ 
+ 	@ otherwise try vic3
+ 	addeq	\tmp, \base, #(VA_VIC3 - VA_VIC2)
+ 	addeq	\irqnr, \irqnr, #32
+-	ldreq	\irqstat, [ \tmp, # VIC_IRQ_STATUS ]
++	ldreq	\irqstat, [\tmp, #VIC_IRQ_STATUS]
+ 	teqeq	\irqstat, #0
+ 
+ 	clzne	\irqstat, \irqstat
+diff --git a/arch/arm/mach-s5l8930/include/mach/t4_ramfont.h b/arch/arm/mach-s5l8930/include/mach/t4_ramfont.h
+new file mode 100644
+index 00000000..b7a8ea4d
+--- /dev/null
++++ b/arch/arm/mach-s5l8930/include/mach/t4_ramfont.h
+@@ -0,0 +1,5 @@
++/* Linux VGA 8x8 font; see drivers/video/console/font_8x8.c and COPYING. */
++#ifndef T4_RAMFONT_H
++#define T4_RAMFONT_H
++static const unsigned char t4_ramfont[2048]={0,0,0,0,0,0,0,0,126,129,165,129,189,153,129,126,126,255,219,255,195,231,255,126,108,254,254,254,124,56,16,0,16,56,124,254,124,56,16,0,56,124,56,254,254,214,16,56,16,56,124,254,254,124,16,56,0,0,24,60,60,24,0,0,255,255,231,195,195,231,255,255,0,60,102,66,66,102,60,0,255,195,153,189,189,153,195,255,15,7,15,125,204,204,204,120,60,102,102,102,60,24,126,24,63,51,63,48,48,112,240,224,127,99,127,99,99,103,230,192,24,219,60,231,231,60,219,24,128,224,248,254,248,224,128,0,2,14,62,254,62,14,2,0,24,60,126,24,24,126,60,24,102,102,102,102,102,0,102,0,127,219,219,123,27,27,27,0,62,97,60,102,102,60,134,124,0,0,0,0,126,126,126,0,24,60,126,24,126,60,24,255,24,60,126,24,24,24,24,0,24,24,24,24,126,60,24,0,0,24,12,254,12,24,0,0,0,48,96,254,96,48,0,0,0,0,192,192,192,254,0,0,0,36,102,255,102,36,0,0,0,24,60,126,255,255,0,0,0,255,255,126,60,24,0,0,0,0,0,0,0,0,0,0,24,60,60,24,24,0,24,0,102,102,36,0,0,0,0,0,108,108,254,108,254,108,108,0,24,62,96,60,6,124,24,0,0,198,204,24,48,102,198,0,56,108,56,118,220,204,118,0,24,24,48,0,0,0,0,0,12,24,48,48,48,24,12,0,48,24,12,12,12,24,48,0,0,102,60,255,60,102,0,0,0,24,24,126,24,24,0,0,0,0,0,0,0,24,24,48,0,0,0,126,0,0,0,0,0,0,0,0,0,24,24,0,6,12,24,48,96,192,128,0,56,108,198,214,198,108,56,0,24,56,24,24,24,24,126,0,124,198,6,28,48,102,254,0,124,198,6,60,6,198,124,0,28,60,108,204,254,12,30,0,254,192,192,252,6,198,124,0,56,96,192,252,198,198,124,0,254,198,12,24,48,48,48,0,124,198,198,124,198,198,124,0,124,198,198,126,6,12,120,0,0,24,24,0,0,24,24,0,0,24,24,0,0,24,24,48,6,12,24,48,24,12,6,0,0,0,126,0,0,126,0,0,96,48,24,12,24,48,96,0,124,198,12,24,24,0,24,0,124,198,222,222,222,192,120,0,56,108,198,254,198,198,198,0,252,102,102,124,102,102,252,0,60,102,192,192,192,102,60,0,248,108,102,102,102,108,248,0,254,98,104,120,104,98,254,0,254,98,104,120,104,96,240,0,60,102,192,192,206,102,58,0,198,198,198,254,198,198,198,0,60,24,24,24,24,24,60,0,30,12,12,12,204,204,120,0,230,102,108,120,108,102,230,0,240,96,96,96,98,102,254,0,198,238,254,254,214,198,198,0,198,230,246,222,206,198,198,0,124,198,198,198,198,198,124,0,252,102,102,124,96,96,240,0,124,198,198,198,198,206,124,14,252,102,102,124,108,102,230,0,60,102,48,24,12,102,60,0,126,126,90,24,24,24,60,0,198,198,198,198,198,198,124,0,198,198,198,198,198,108,56,0,198,198,198,214,214,254,108,0,198,198,108,56,108,198,198,0,102,102,102,60,24,24,60,0,254,198,140,24,50,102,254,0,60,48,48,48,48,48,60,0,192,96,48,24,12,6,2,0,60,12,12,12,12,12,60,0,16,56,108,198,0,0,0,0,0,0,0,0,0,0,0,255,48,24,12,0,0,0,0,0,0,0,120,12,124,204,118,0,224,96,124,102,102,102,220,0,0,0,124,198,192,198,124,0,28,12,124,204,204,204,118,0,0,0,124,198,254,192,124,0,60,102,96,248,96,96,240,0,0,0,118,204,204,124,12,248,224,96,108,118,102,102,230,0,24,0,56,24,24,24,60,0,6,0,6,6,6,102,102,60,224,96,102,108,120,108,230,0,56,24,24,24,24,24,60,0,0,0,236,254,214,214,214,0,0,0,220,102,102,102,102,0,0,0,124,198,198,198,124,0,0,0,220,102,102,124,96,240,0,0,118,204,204,124,12,30,0,0,220,118,96,96,240,0,0,0,126,192,124,6,252,0,48,48,252,48,48,54,28,0,0,0,204,204,204,204,118,0,0,0,198,198,198,108,56,0,0,0,198,214,214,254,108,0,0,0,198,108,56,108,198,0,0,0,198,198,198,126,6,252,0,0,126,76,24,50,126,0,14,24,24,112,24,24,14,0,24,24,24,24,24,24,24,0,112,24,24,14,24,24,112,0,118,220,0,0,0,0,0,0,0,16,56,108,198,198,254,0,124,198,192,192,198,124,12,120,204,0,204,204,204,204,118,0,12,24,124,198,254,192,124,0,124,130,120,12,124,204,118,0,198,0,120,12,124,204,118,0,48,24,120,12,124,204,118,0,48,48,120,12,124,204,118,0,0,0,126,192,192,126,12,56,124,130,124,198,254,192,124,0,198,0,124,198,254,192,124,0,48,24,124,198,254,192,124,0,102,0,56,24,24,24,60,0,124,130,56,24,24,24,60,0,48,24,0,56,24,24,60,0,198,56,108,198,254,198,198,0,56,108,124,198,254,198,198,0,24,48,254,192,248,192,254,0,0,0,126,24,126,216,126,0,62,108,204,254,204,204,206,0,124,130,124,198,198,198,124,0,198,0,124,198,198,198,124,0,48,24,124,198,198,198,124,0,120,132,0,204,204,204,118,0,96,48,204,204,204,204,118,0,198,0,198,198,198,126,6,252,198,56,108,198,198,108,56,0,198,0,198,198,198,198,124,0,24,24,126,192,192,126,24,24,56,108,100,240,96,102,252,0,102,102,60,126,24,126,24,24,248,204,204,250,198,207,198,199,14,27,24,60,24,216,112,0,24,48,120,12,124,204,118,0,12,24,0,56,24,24,60,0,12,24,124,198,198,198,124,0,24,48,204,204,204,204,118,0,118,220,0,220,102,102,102,0,118,220,0,230,246,222,206,0,60,108,108,62,0,126,0,0,56,108,108,56,0,124,0,0,24,0,24,24,48,99,62,0,0,0,0,254,192,192,0,0,0,0,0,254,6,6,0,0,99,230,108,126,51,102,204,15,99,230,108,122,54,106,223,6,24,0,24,24,60,60,24,0,0,51,102,204,102,51,0,0,0,204,102,51,102,204,0,0,34,136,34,136,34,136,34,136,85,170,85,170,85,170,85,170,119,221,119,221,119,221,119,221,24,24,24,24,24,24,24,24,24,24,24,24,248,24,24,24,24,24,248,24,248,24,24,24,54,54,54,54,246,54,54,54,0,0,0,0,254,54,54,54,0,0,248,24,248,24,24,24,54,54,246,6,246,54,54,54,54,54,54,54,54,54,54,54,0,0,254,6,246,54,54,54,54,54,246,6,254,0,0,0,54,54,54,54,254,0,0,0,24,24,248,24,248,0,0,0,0,0,0,0,248,24,24,24,24,24,24,24,31,0,0,0,24,24,24,24,255,0,0,0,0,0,0,0,255,24,24,24,24,24,24,24,31,24,24,24,0,0,0,0,255,0,0,0,24,24,24,24,255,24,24,24,24,24,31,24,31,24,24,24,54,54,54,54,55,54,54,54,54,54,55,48,63,0,0,0,0,0,63,48,55,54,54,54,54,54,247,0,255,0,0,0,0,0,255,0,247,54,54,54,54,54,55,48,55,54,54,54,0,0,255,0,255,0,0,0,54,54,247,0,247,54,54,54,24,24,255,0,255,0,0,0,54,54,54,54,255,0,0,0,0,0,255,0,255,24,24,24,0,0,0,0,255,54,54,54,54,54,54,54,63,0,0,0,24,24,31,24,31,0,0,0,0,0,31,24,31,24,24,24,0,0,0,0,63,54,54,54,54,54,54,54,255,54,54,54,24,24,255,24,255,24,24,24,24,24,24,24,248,0,0,0,0,0,0,0,31,24,24,24,255,255,255,255,255,255,255,255,0,0,0,0,255,255,255,255,240,240,240,240,240,240,240,240,15,15,15,15,15,15,15,15,255,255,255,255,0,0,0,0,0,0,118,220,200,220,118,0,120,204,204,216,204,198,204,0,254,198,192,192,192,192,192,0,0,0,254,108,108,108,108,0,254,198,96,48,96,198,254,0,0,0,126,216,216,216,112,0,0,0,102,102,102,102,124,192,0,118,220,24,24,24,24,0,126,24,60,102,102,60,24,126,56,108,198,254,198,108,56,0,56,108,198,198,108,108,238,0,14,24,12,62,102,102,60,0,0,0,126,219,219,126,0,0,6,12,126,219,219,126,96,192,30,48,96,126,96,48,30,0,0,124,198,198,198,198,198,0,0,254,0,254,0,254,0,0,24,24,126,24,24,0,126,0,48,24,12,24,48,0,126,0,12,24,48,24,12,0,126,0,14,27,27,24,24,24,24,24,24,24,24,24,24,216,216,112,0,24,0,126,0,24,0,0,0,118,220,0,118,220,0,0,56,108,108,56,0,0,0,0,0,0,0,24,24,0,0,0,0,0,0,24,0,0,0,0,15,12,12,12,236,108,60,28,108,54,54,54,54,0,0,0,120,12,24,48,124,0,0,0,0,0,60,60,60,60,0,0,0,0,0,0,0,0,0,0};
++#endif
+diff --git a/arch/arm/mach-s5l8930/include/mach/uncompress.h b/arch/arm/mach-s5l8930/include/mach/uncompress.h
+index 001cf1a1..1f60eeb4 100644
+--- a/arch/arm/mach-s5l8930/include/mach/uncompress.h
++++ b/arch/arm/mach-s5l8930/include/mach/uncompress.h
+@@ -1,22 +1,27 @@
+-#define UART_UTRSTAT (*(volatile unsigned char*)(0x82500010))
+-#define UART_UTXH (*(volatile unsigned char*)(0x82500020))
+-
++/* Real Linux decompressor output to the inherited framebuffer, not UART.
++ * Shared RAM block was validated by the host-loaded handoff adapter.
++ */
++#include <mach/t4_ramfont.h>
++#define T4_INFO ((volatile unsigned int *)0x03f00000)
+ static inline void putc(int c)
+ {
+-	while((UART_UTRSTAT & 4) == 0)
+-		barrier();
+-
+-	UART_UTXH = c;
+-}
+-
+-static inline void flush(void)
+-{
+-	while((UART_UTRSTAT & 4) == 0)
+-		barrier();
++    volatile unsigned int *v=T4_INFO,*fb;
++    unsigned int x,y,col,row;
++    if(v[0]!=0x54344c58 || v[2]!=640 || v[3]!=960 || v[4]!=640 || v[5]!=6 ||
++       v[1]<0x08000000 || v[1]>0x10000000-640*960*4 || (v[1]&15)) return;
++    fb=(volatile unsigned int *)v[1];col=v[6];row=v[7];
++    if(col>=80 || row>=120) col=row=0;
++    if(c=='\r') col=0;
++    else if(c=='\n') { col=0;row++; }
++    else {
++        for(y=0;y<8;y++) for(x=0;x<8;x++)
++            fb[(row*8+y)*640+col*8+x]=
++                (t4_ramfont[((unsigned char)c)*8+y]&(0x80>>x)) ? 0xffffff : 0;
++        if(++col==80) { col=0;row++; }
++    }
++    if(row>=120) row=0;
++    v[6]=col;v[7]=row;
+ }
+-
+-/*
+- * nothing to do
+- */
++static inline void flush(void) { }
+ #define arch_decomp_setup()
+ #define arch_decomp_wdog()
+diff --git a/arch/arm/mach-s5l8930/mach-ipodtouch4g.c b/arch/arm/mach-s5l8930/mach-ipodtouch4g.c
+index 21ac7985..b503f6cf 100644
+--- a/arch/arm/mach-s5l8930/mach-ipodtouch4g.c
++++ b/arch/arm/mach-s5l8930/mach-ipodtouch4g.c
+@@ -111,22 +111,30 @@ static struct spi_board_info __initdata spidevs[] = {
+ 	},
+ };
+ 
++extern void t4_ramfb_reserve(void);
++extern void t4_ramfb_console_init(void);
++static void __init t4_map_io(void) {
++ t4_ramfb_console_init();
++ s5l8930_map_io();
++}
++
+ static void __init ipt4g_init(void)
+ {
+ 	s5l8930_init();
+ 
+-	s5l8930_register_h2fmi();
++	/* RAM-only bring-up: do not probe the device's NAND storage. */
+ 
+ 	//s5l8930_register_gpio_keys(buttons, ARRAY_SIZE(buttons));
+-	s5l8930_register_mipi_dsim(&video_mode, 2, 57, 1, 3);
+-	s5l8930_register_clcd(&video_mode, 24, &clcd_info);
++	/* RAM test: preserve the already running OpeniBoot display. */
++	
+ 
+ 	//spi_register_board_info(spidevs, ARRAY_SIZE(spidevs));
+ }
+ 
+ MACHINE_START(IPOD_TOUCH_4G, "Apple iPod Touch 4G")
+ 	/* Maintainer: iDroid Project */
+-	.map_io		= s5l8930_map_io,
++	.reserve = t4_ramfb_reserve,
++	.map_io = t4_map_io,
+ 	.init_irq	= s5l8930_init_irq,
+ 	.timer		= &s5l8930_timer,
+ 	.init_machine	= ipt4g_init,
+diff --git a/arch/arm/mach-s5l8930/t4-android-fb.c b/arch/arm/mach-s5l8930/t4-android-fb.c
+new file mode 100644
+index 00000000..94b438d0
+--- /dev/null
++++ b/arch/arm/mach-s5l8930/t4-android-fb.c
+@@ -0,0 +1,310 @@
++/*
++ * t4fb - Android framebuffer on the display openiboot left running (A4).
++ *
++ * Linux has no display driver here: openiboot scans out a 640x960 xRGB8888
++ * buffer at t4fb= (RAM). Android draws into a RAM shadow that is copied to
++ * that buffer by a delayed work item.
++ *
++ * Default (lowres=1): Android sees 320x480 RGB565 with two pages
++ * (yres_virtual 960) so gralloc page-flips; each flip (pan) marks the page
++ * dirty and the worker, polling every jiffy, 2x-scales it to the real
++ * buffer. A safety refresh runs every 50 jiffies.
++ * lowres=0 (t4fb.lowres=0): the original T4 behaviour - 640x960 RGBX8888,
++ * single page, full copy every 10 jiffies.
++ *
++ * Rewritten from the touch4-idroid T4 kernel (Peterdobby) behaviour.
++ */
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/fb.h>
++#include <linux/mm.h>
++#include <linux/gfp.h>
++#include <linux/mutex.h>
++#include <linux/workqueue.h>
++#include <asm/cacheflush.h>
++
++#define HW_W	640
++#define HW_H	960
++#define SHADOW_ORDER	10		/* 4 MB */
++
++extern unsigned long t4_ramfb_physical(void);
++extern void t4_ramfb_android_owner(int owner);
++
++#ifdef MODULE_PARAM_PREFIX
++#undef MODULE_PARAM_PREFIX
++#endif
++#define MODULE_PARAM_PREFIX "t4fb."
++
++static int lowres = 1;
++module_param(lowres, int, 0444);
++MODULE_PARM_DESC(lowres, "1 = 320x480 RGB565 page-flipped, 2x scaled (default); 0 = 640x960 RGBX8888");
++
++static struct t4fb {
++	atomic_t open;
++	int first_frame;
++	struct fb_info *info;
++	void *shadow;
++	u32 *hw;
++	struct delayed_work work;
++	u32 pseudo_palette[16];
++	/* lowres page flipping */
++	volatile int dirty;
++	volatile unsigned int yoffset;
++	unsigned int idle_ticks;
++} t4;
++
++static DEFINE_MUTEX(t4_lock);
++
++static inline u32 rgb565_to_xrgb(u32 p)
++{
++	return ((p & 0xF800) << 8) | ((p & 0x07E0) << 5) | ((p & 0x001F) << 3);
++}
++
++static void t4_copy_lowres(void)
++{
++	const u32 *src = t4.shadow + t4.yoffset * 640;	/* 320 px * 2 B */
++	u32 *d0 = t4.hw, *d1;
++	int y, x;
++
++	for (y = 0; y < 480; y++) {
++		d1 = d0 + HW_W;
++		for (x = 0; x < 160; x++) {
++			u32 p = *src++;
++			u32 a = rgb565_to_xrgb(p & 0xFFFF);
++			u32 b = rgb565_to_xrgb(p >> 16);
++			d0[0] = a; d0[1] = a; d0[2] = b; d0[3] = b;
++			d1[0] = a; d1[1] = a; d1[2] = b; d1[3] = b;
++			d0 += 4; d1 += 4;
++		}
++		d0 = d1;
++	}
++}
++
++static void t4_copy_fullres(void)
++{
++	int i;
++
++	if (t4.info->var.bits_per_pixel == 16) {
++		const u16 *s = t4.shadow;
++		for (i = 0; i < HW_W * HW_H; i++)
++			t4.hw[i] = rgb565_to_xrgb(s[i]);
++	} else {
++		const u32 *s = t4.shadow;	/* RGBX (R low) -> xRGB */
++		for (i = 0; i < HW_W * HW_H; i++) {
++			u32 p = s[i];
++			t4.hw[i] = ((p & 0xFF) << 16) | (p & 0xFF00) | ((p >> 16) & 0xFF);
++		}
++	}
++}
++
++static int t4_shadow_has_pixels(void)
++{
++	const u32 *s = t4.shadow;
++	unsigned int n = t4.info->fix.smem_len / 4, i;
++
++	for (i = 0; i < n; i++)
++		if (s[i] & (t4.info->var.bits_per_pixel == 32 ? 0x00FFFFFF : 0xFFFFFFFF))
++			return 1;
++	return 0;
++}
++
++static void t4_scan(struct work_struct *w)
++{
++	int copied = 0;
++
++	mutex_lock(&t4_lock);
++	if (atomic_read(&t4.open) > 0) {
++		if (!t4.first_frame && t4_shadow_has_pixels()) {
++			t4.first_frame = 1;
++			t4.dirty = 1;
++			printk(KERN_NOTICE "T4_FB_FIRST_FRAME: real userspace pixel buffer; printk retained in ring\n");
++			t4_ramfb_android_owner(1);
++		}
++		if (t4.first_frame) {
++			if (lowres) {
++				if (t4.dirty || ++t4.idle_ticks >= 50) {
++					t4.dirty = 0;
++					t4.idle_ticks = 0;
++					t4_copy_lowres();
++					copied = 1;
++				}
++			} else {
++				t4_copy_fullres();
++				copied = 1;
++			}
++			if (copied)
++				__cpuc_flush_dcache_area(t4.hw, HW_W * HW_H * 4);
++		}
++	}
++	mutex_unlock(&t4_lock);
++	schedule_delayed_work(&t4.work, lowres ? 1 : 10);
++}
++
++static int t4_open(struct fb_info *info, int user)
++{
++	atomic_inc(&t4.open);
++	printk(KERN_NOTICE "T4_FB_OPEN: inherited display, page-aligned RAM gralloc buffer\n");
++	return 0;
++}
++
++static int t4_release(struct fb_info *info, int user)
++{
++	mutex_lock(&t4_lock);
++	if (atomic_dec_return(&t4.open) == 0) {
++		t4.first_frame = 0;
++		t4_ramfb_android_owner(0);
++		printk(KERN_NOTICE "T4_FB_CLOSED: restoring Linux screen diagnostics\n");
++	}
++	mutex_unlock(&t4_lock);
++	return 0;
++}
++
++static int t4_check(struct fb_var_screeninfo *var, struct fb_info *info)
++{
++	unsigned int w = lowres ? 320 : HW_W, h = lowres ? 480 : HW_H;
++	unsigned int vh = lowres ? 2 * h : h;
++
++	if (var->xres != w || var->yres != h || var->xres_virtual != w ||
++	    var->yres_virtual != vh || var->xoffset != 0 ||
++	    var->yoffset > vh - h)
++		return -EINVAL;
++	if (var->bits_per_pixel != 16 && var->bits_per_pixel != 32)
++		return -EINVAL;
++	if (lowres && var->bits_per_pixel != 16)
++		return -EINVAL;
++
++	if (var->bits_per_pixel == 16) {
++		var->red.offset = 11;	var->red.length = 5;
++		var->green.offset = 5;	var->green.length = 6;
++		var->blue.offset = 0;	var->blue.length = 5;
++	} else {
++		var->red.offset = 0;	var->red.length = 8;
++		var->green.offset = 8;	var->green.length = 8;
++		var->blue.offset = 16;	var->blue.length = 8;
++	}
++	var->transp.offset = 0;	var->transp.length = 0;
++	var->red.msb_right = var->green.msb_right = var->blue.msb_right = 0;
++	var->transp.msb_right = 0;
++	var->grayscale = 0;
++	var->nonstd = 0;
++	return 0;
++}
++
++static int t4_set_par(struct fb_info *info)
++{
++	mutex_lock(&t4_lock);
++	info->fix.line_length = info->var.xres_virtual * (info->var.bits_per_pixel / 8);
++	info->fix.smem_len = info->fix.line_length * info->var.yres_virtual;
++	info->screen_size = info->fix.smem_len;
++	mutex_unlock(&t4_lock);
++	return 0;
++}
++
++static int t4_pan(struct fb_var_screeninfo *var, struct fb_info *info)
++{
++	if (var->xoffset != 0)
++		return -EINVAL;
++	if (!lowres)
++		return var->yoffset ? -EINVAL : 0;
++	if (var->yoffset > 480)
++		return -EINVAL;
++	t4.yoffset = var->yoffset;
++	t4.dirty = 1;
++	return 0;
++}
++
++static int t4_blank(int blank, struct fb_info *info)
++{
++	return 0;
++}
++
++static int t4_mmap(struct fb_info *info, struct vm_area_struct *vma)
++{
++	unsigned long size = vma->vm_end - vma->vm_start;
++	unsigned long off = vma->vm_pgoff << PAGE_SHIFT;
++	unsigned long len = PAGE_ALIGN(info->fix.smem_len);
++
++	if (off > len || size > len - off)
++		return -EINVAL;
++	vma->vm_flags |= VM_IO | VM_RESERVED;
++	return remap_pfn_range(vma, vma->vm_start,
++			(virt_to_phys(t4.shadow) + off) >> PAGE_SHIFT,
++			size, vma->vm_page_prot);
++}
++
++static struct fb_ops t4_ops = {
++	.owner		= THIS_MODULE,
++	.fb_open	= t4_open,
++	.fb_release	= t4_release,
++	.fb_check_var	= t4_check,
++	.fb_set_par	= t4_set_par,
++	.fb_blank	= t4_blank,
++	.fb_pan_display	= t4_pan,
++	.fb_fillrect	= cfb_fillrect,
++	.fb_copyarea	= cfb_copyarea,
++	.fb_imageblit	= cfb_imageblit,
++	.fb_mmap	= t4_mmap,
++};
++
++static int __init t4_fb_init(void)
++{
++	unsigned long phys = t4_ramfb_physical();
++	struct fb_info *info;
++	int i, ret;
++
++	if (phys < 0x08000000 || phys > 0x10000000 - HW_W * HW_H * 4 || (phys & 15))
++		return -ENODEV;
++
++	t4.shadow = (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, SHADOW_ORDER);
++	if (!t4.shadow)
++		return -ENOMEM;
++	info = framebuffer_alloc(0, NULL);
++	if (!info) {
++		free_pages((unsigned long)t4.shadow, SHADOW_ORDER);
++		return -ENOMEM;
++	}
++	t4.info = info;
++	t4.hw = __va(phys);
++
++	strcpy(info->fix.id, "T4-inherited");
++	info->fix.smem_start = virt_to_phys(t4.shadow);
++	info->fix.type = FB_TYPE_PACKED_PIXELS;
++	info->fix.visual = FB_VISUAL_TRUECOLOR;
++	info->fix.ypanstep = lowres ? 1 : 0;
++	info->screen_base = t4.shadow;
++	info->fbops = &t4_ops;
++	info->flags = FBINFO_DEFAULT;
++	info->pseudo_palette = t4.pseudo_palette;
++
++	info->var.xres = info->var.xres_virtual = lowres ? 320 : HW_W;
++	info->var.yres = lowres ? 480 : HW_H;
++	info->var.yres_virtual = lowres ? 960 : HW_H;
++	info->var.bits_per_pixel = lowres ? 16 : 32;
++	info->var.width = 50;		/* mm */
++	info->var.height = 75;
++	info->var.pixclock = 27126;
++	t4_check(&info->var, info);
++	t4_set_par(info);
++
++	for (i = 0; i < (1 << SHADOW_ORDER); i++)
++		SetPageReserved(virt_to_page(t4.shadow + i * PAGE_SIZE));
++
++	ret = register_framebuffer(info);
++	if (ret) {
++		for (i = 0; i < (1 << SHADOW_ORDER); i++)
++			ClearPageReserved(virt_to_page(t4.shadow + i * PAGE_SIZE));
++		framebuffer_release(info);
++		free_pages((unsigned long)t4.shadow, SHADOW_ORDER);
++		return ret;
++	}
++
++	INIT_DELAYED_WORK(&t4.work, t4_scan);
++	schedule_delayed_work(&t4.work, 10);
++	printk(KERN_NOTICE "T4_FB_READY fb%d %ux%u %s shadow=%08lx inherited=%08lx; no display MMIO\n",
++	       info->node, info->var.xres, info->var.yres,
++	       lowres ? "RGB565 2-page, 2x scaled" : "RGBX8888/RGB565",
++	       info->fix.smem_start, phys);
++	return 0;
++}
++late_initcall(t4_fb_init);
+diff --git a/arch/arm/mach-s5l8930/t4-keys.c b/arch/arm/mach-s5l8930/t4-keys.c
+new file mode 100644
+index 00000000..70db871b
+--- /dev/null
++++ b/arch/arm/mach-s5l8930/t4-keys.c
+@@ -0,0 +1,178 @@
++/*
++ * t4-ram-keys - A4 hardware buttons as an input device, by polling the
++ * GPIO pin registers (no IRQ setup, read-only).
++ *
++ * Pins 0..3 (VA_GPIO + 4*n, bit 0, active low), polled every 20 ms with a
++ * 2-sample debounce. Pins 0 and 1 have short / long (>800 ms) functions:
++ *   pin 0: short ENTER, long HOME      pin 1: short ESC, long MENU
++ *   pin 2: VOLUMEUP                    pin 3: VOLUMEDOWN
++ * A key only becomes live after it has been seen released once (so a
++ * button held during boot does not fire).
++ *
++ * Rewritten from the touch4-idroid T4 kernel (Peterdobby) behaviour.
++ */
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/input.h>
++#include <linux/workqueue.h>
++#include <linux/jiffies.h>
++#include <linux/io.h>
++#include <mach/map.h>
++
++#define T4_PINS		4
++#define T4_POLL_MS	20
++#define T4_LONG_POLLS	40		/* > 39 polls = 800 ms */
++
++static const unsigned short t4_codes[6] = {
++	KEY_ENTER, KEY_HOME, KEY_ESC, KEY_MENU, KEY_VOLUMEUP, KEY_VOLUMEDOWN,
++};
++
++static struct {
++	struct input_dev *dev;
++	struct delayed_work work;
++	struct t4_key {
++		int state;		/* debounced, 1 = pressed */
++		int last;		/* last raw sample */
++		int stable;		/* consecutive equal samples (max 2) */
++		int armed;		/* seen released since boot */
++		unsigned int press_poll;
++		int long_fired;
++	} k[T4_PINS];
++	unsigned int polls, events, raw, pulses;
++	int last_code, last_value;
++} t4k;
++
++static unsigned int t4_read_keys(void)
++{
++	unsigned int v = 0, i;
++
++	for (i = 0; i < 8; i++)
++		v |= ((__raw_readl(VA_GPIO + 4 * i) & 1) ^ 1) << i;
++	t4k.raw = v;
++	return v & 0xF;
++}
++
++static void t4_emit(int idx, int value)
++{
++	unsigned short code = t4_codes[idx];
++
++	t4k.events++;
++	t4k.last_code = idx;
++	t4k.last_value = value;
++	input_event(t4k.dev, EV_KEY, code, value ? 1 : 0);
++	input_sync(t4k.dev);
++	if (t4k.events <= 32)
++		printk(KERN_NOTICE "T4_INPUT event=%u code=%u value=%d raw=%x\n",
++		       t4k.events, code, value, t4k.raw);
++}
++
++static void t4_poll(struct work_struct *w)
++{
++	unsigned int raw = t4_read_keys(), i;
++
++	t4k.polls++;
++	for (i = 0; i < T4_PINS; i++) {
++		struct t4_key *k = &t4k.k[i];
++		int v = (raw >> i) & 1;
++
++		if (v != k->last) {
++			k->last = v;
++			k->stable = 1;
++		} else if (k->stable <= 1) {
++			k->stable++;
++		}
++
++		if (k->stable == 2 && k->state != v) {
++			k->state = v;
++			if (!k->armed) {
++				if (!v)
++					k->armed = 1;
++				continue;
++			}
++			if (v) {			/* pressed */
++				k->press_poll = t4k.polls;
++				k->long_fired = 0;
++				if (i >= 2)
++					t4_emit(i == 2 ? 4 : 5, 1);
++			} else {			/* released */
++				if (i >= 2)
++					t4_emit(i == 2 ? 4 : 5, 0);
++				else if (!k->long_fired) {
++					int idx = i == 0 ? 0 : 2;	/* short press */
++					t4_emit(idx, 1);
++					t4_emit(idx, 0);
++				}
++			}
++		}
++		/* long press on pins 0/1 */
++		if (i <= 1 && k->armed && k->state && !k->long_fired &&
++		    t4k.polls - k->press_poll > T4_LONG_POLLS - 1) {
++			int idx = i == 0 ? 1 : 3;
++			k->long_fired = 1;
++			t4_emit(idx, 1);
++			t4_emit(idx, 0);
++		}
++	}
++	schedule_delayed_work(&t4k.work, max(msecs_to_jiffies(T4_POLL_MS), 1UL));
++}
++
++static ssize_t t4_status_show(struct device *d, struct device_attribute *a, char *buf)
++{
++	return sprintf(buf, "polls=%u pressed_mask=%x events=%u last_action=%u value=%u pins=0,1,2,3 read_only=1\n",
++		       t4k.polls, t4k.raw & 0xF, t4k.events, t4k.last_code, t4k.last_value);
++}
++
++/* kept for the T4 userspace scripts (heartbeat writes); no on-screen HUD */
++static ssize_t t4_pulse_store(struct device *d, struct device_attribute *a,
++			      const char *buf, size_t n)
++{
++	t4k.pulses++;
++	return n;
++}
++
++static DEVICE_ATTR(t4_status, 0444, t4_status_show, NULL);
++static DEVICE_ATTR(t4_pulse, 0222, NULL, t4_pulse_store);
++
++static int __init t4_keys_init(void)
++{
++	struct input_dev *dev = input_allocate_device();
++	unsigned int raw, i;
++	int ret;
++
++	if (!dev)
++		return -ENOMEM;
++	dev->name = "t4-ram-keys";
++	dev->phys = "t4-ram-keys/input0";
++	dev->id.bustype = BUS_HOST;
++	dev->id.vendor = 0x05ac;
++	dev->id.product = 0x0004;
++	dev->id.version = 0x0001;
++	for (i = 0; i < ARRAY_SIZE(t4_codes); i++)
++		input_set_capability(dev, EV_KEY, t4_codes[i]);
++	__set_bit(EV_REP, dev->evbit);
++
++	ret = input_register_device(dev);
++	if (ret) {
++		input_free_device(dev);
++		return ret;
++	}
++	t4k.dev = dev;
++	dev->rep[REP_DELAY] = 400;
++	dev->rep[REP_PERIOD] = 140;
++	if (device_create_file(&dev->dev, &dev_attr_t4_status) ||
++	    device_create_file(&dev->dev, &dev_attr_t4_pulse))
++		printk(KERN_WARNING "t4-ram-keys: sysfs attributes failed\n");
++
++	raw = t4_read_keys();
++	for (i = 0; i < T4_PINS; i++) {
++		int v = (raw >> i) & 1;
++		t4k.k[i].state = t4k.k[i].last = v;
++		t4k.k[i].stable = 2;
++		t4k.k[i].armed = !v;
++	}
++	INIT_DELAYED_WORK(&t4k.work, t4_poll);
++	schedule_delayed_work(&t4k.work, max(msecs_to_jiffies(T4_POLL_MS), 1UL));
++	printk(KERN_NOTICE "T4_INPUT_READY: t4-ram-keys; read-only GPIO polling; initial=%x; touch not registered\n", raw);
++	return 0;
++}
++late_initcall(t4_keys_init);
+diff --git a/arch/arm/mach-s5l8930/t4-ramfb.c b/arch/arm/mach-s5l8930/t4-ramfb.c
+new file mode 100644
+index 00000000..0b7ddab8
+--- /dev/null
++++ b/arch/arm/mach-s5l8930/t4-ramfb.c
+@@ -0,0 +1,72 @@
++/* Early Linux printk console over OpeniBoot's inherited RAM framebuffer.
++ * No CLCD/MIPI/GPIO programming. Enabled only by validated t4fb= parameter.
++ */
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/console.h>
++#include <linux/memblock.h>
++#include <linux/mm.h>
++#include <asm/memory.h>
++#include <asm/cacheflush.h>
++#include <mach/t4_ramfont.h>
++
++static unsigned long fb_phys;
++static unsigned int *pixels;
++static int android_owner;	/* t4fb: Android is drawing, stay off the screen */
++static unsigned int col,row;
++
++unsigned long t4_ramfb_physical(void) { return fb_phys; }
++void t4_ramfb_android_owner(int owner) { android_owner = owner; }
++
++static int __init ramfb_param(char *s)
++{
++    unsigned long n=simple_strtoul(s,NULL,0);
++    if(n>=0x08000000 && n<=0x10000000-640*960*4 && !(n&15)) fb_phys=n;
++    return 0;
++}
++early_param("t4fb",ramfb_param);
++
++void __init t4_ramfb_reserve(void)
++{
++    if(fb_phys) memblock_reserve(fb_phys&PAGE_MASK,
++        PAGE_ALIGN((fb_phys&~PAGE_MASK)+640*960*4));
++    memblock_reserve(0x03f00000,PAGE_SIZE);
++}
++
++static void ramfb_write(struct console *co,const char *s,unsigned int count)
++{
++    unsigned int c,x,y;
++    (void)co;
++    if(!pixels || android_owner) return;
++    while(count--) {
++        c=(unsigned char)*s++;
++        if(c=='\r') { col=0;continue; }
++        if(c=='\n') { col=0;row++; }
++        else {
++            if(c=='\t') c=' ';
++            for(y=0;y<8;y++) for(x=0;x<8;x++)
++                pixels[(row*8+y)*640+col*8+x]=
++                    (t4_ramfont[c*8+y]&(0x80>>x)) ? 0xffffff : 0;
++            if(++col==80) { col=0;row++; }
++        }
++        if(row>=120) {
++            for(y=0;y<952*640;y++) pixels[y]=pixels[y+8*640];
++            for(;y<960*640;y++) pixels[y]=0;
++            row=119;
++        }
++    }
++    __cpuc_flush_dcache_area(pixels,640*960*4);
++}
++
++static struct console ramfb_console={
++    .name="t4fb", .write=ramfb_write,
++    .flags=CON_ENABLED|CON_PRINTBUFFER, .index=-1,
++};
++
++void __init t4_ramfb_console_init(void)
++{
++    if(!fb_phys) return;
++    pixels=__va(fb_phys);col=row=0;
++    register_console(&ramfb_console);
++    printk(KERN_NOTICE "T4_LINUX_RAM_01: Linux printk console active; no storage mounted\n");
++}
+diff --git a/arch/arm/mm/mmu.c b/arch/arm/mm/mmu.c
+index 594d677b..9f4e106e 100644
+--- a/arch/arm/mm/mmu.c
++++ b/arch/arm/mm/mmu.c
+@@ -169,6 +169,27 @@ static int __init noalign_setup(char *__unused)
+ }
+ __setup("noalign", noalign_setup);
+ 
++#ifdef CONFIG_T4_ANDROID_RAM
++/* T4: Gingerbread binaries do unaligned accesses; clear SCTLR.A as an
++ * EARLY param (the normal __setup runs too late) and verify it. */
++static int __init t4_early_noalign(char *arg)
++{
++	unsigned long before, after;
++
++	asm volatile("mrc p15, 0, %0, c1, c0, 0" : "=r" (before));
++	if (!(before & (1 << 22)))
++		panic("T4_ALIGN U=0");
++	noalign_setup(arg);
++	asm volatile("mrc p15, 0, %0, c1, c0, 0" : "=r" (after));
++	printk(KERN_NOTICE "T4_ALIGN before=%08lx after=%08lx\n", before, after);
++	if (after != (before & ~2UL))
++		panic("T4_ALIGN SCTLR mismatch");
++	printk(KERN_NOTICE "T4_ALIGN native early noalign active\n");
++	return 0;
++}
++early_param("noalign", t4_early_noalign);
++#endif
++
+ #ifndef CONFIG_SMP
+ void adjust_cr(unsigned long mask, unsigned long set)
+ {
+diff --git a/arch/arm/plat-samsung/include/plat/udc-hs.h b/arch/arm/plat-samsung/include/plat/udc-hs.h
+index a22a4f2e..7b6f7cba 100644
+--- a/arch/arm/plat-samsung/include/plat/udc-hs.h
++++ b/arch/arm/plat-samsung/include/plat/udc-hs.h
+@@ -23,7 +23,15 @@ enum s3c_hsotg_dmamode {
+  * @dma: Whether to use DMA or not.
+  * @is_osc: The clock source is an oscillator, not a crystal
+  */
++struct device;
++
+ struct s3c_hsotg_plat {
++	/* optional SoC hooks (A4/S5L8930: Apple PHY, see a4-usb-glue.c) */
++	int	(*phy_init)(struct device *dev, void __iomem *regs);
++	void	(*post_reset)(struct device *dev, void __iomem *regs);
++	void	(*pullup)(struct device *dev, void __iomem *regs, int on);
++	void	(*phy_exit)(struct device *dev, void __iomem *regs);
++
+ 	enum s3c_hsotg_dmamode	dma;
+ 	unsigned int		is_osc : 1;
+ };
+diff --git a/drivers/block/apple/api.c b/drivers/block/apple/api.c
+index 0202f8fc..f22f23d5 100644
+--- a/drivers/block/apple/api.c
++++ b/drivers/block/apple/api.c
+@@ -115,6 +115,9 @@ int apple_nand_write_page(struct apple_nand *_nd, u16 _ce, page_t _page,
+ {
+ 	struct scatterlist sg_buf, sg_oob;
+ 
++#ifdef CONFIG_T4_ANDROID_RAM
++	return -ENODEV;
++#endif
+ 	if(!_nd->write)
+ 		return -EPERM;
+ 
+@@ -128,6 +131,9 @@ EXPORT_SYMBOL_GPL(apple_nand_write_page);
+ 
+ int apple_nand_erase_block(struct apple_nand *_nd, u16 _ce, page_t _page)
+ {
++#ifdef CONFIG_T4_ANDROID_RAM
++	return -ENODEV;
++#endif
+ 	if(!_nd->erase)
+ 		return -EPERM;
+ 
+diff --git a/drivers/block/apple/h2fmi.c b/drivers/block/apple/h2fmi.c
+index 51e3f364..a9be8ead 100644
+--- a/drivers/block/apple/h2fmi.c
++++ b/drivers/block/apple/h2fmi.c
+@@ -1572,6 +1572,9 @@ static int h2fmi_nand_write(struct apple_nand *_nd, size_t _count,
+ 		struct scatterlist *_sg_oob, size_t _sg_num_oob)
+ {
+ 	struct h2fmi_state *state = container_of(_nd, struct h2fmi_state, nand);
++#ifdef CONFIG_T4_ANDROID_RAM
++	return -ENODEV;
++#endif
+ 	return h2fmi_write_pages(state, _count, _chips, _pages,
+ 			_sg_data, _sg_num_data, _sg_oob, _sg_num_oob, H2FMI_WRITE_NORMAL);
+ }
+@@ -1580,6 +1583,9 @@ static int h2fmi_nand_erase(struct apple_nand *_nd, size_t _count,
+ 		u16 *_chips, page_t *_blocks)
+ {
+ 	struct h2fmi_state *state = container_of(_nd, struct h2fmi_state, nand);
++#ifdef CONFIG_T4_ANDROID_RAM
++	return -ENODEV;
++#endif
+ 	return h2fmi_erase_blocks(state, _count, _chips, _blocks);
+ }
+ 
+@@ -2061,6 +2067,9 @@ int __init h2fmi_mod_init(void)
+ 	int i;
+ 	uint32_t val = 0x50F4546A;
+ 
++#ifdef CONFIG_T4_ANDROID_RAM
++	return 0;	/* T4: NAND stays untouched (RAM-only Android) */
++#endif
+ 	for(i = 0; i < ARRAY_SIZE(h2fmi_hash_table); i++)
+ 	{
+ 		int j;
+diff --git a/drivers/mmc/core/sdio.c b/drivers/mmc/core/sdio.c
+index 7da522e9..40e038dc 100644
+--- a/drivers/mmc/core/sdio.c
++++ b/drivers/mmc/core/sdio.c
+@@ -88,6 +88,27 @@ static int sdio_init_func(struct mmc_card *card, unsigned int fn)
+ 		func->max_blksize = func->card->cis.blksize;
+ 	}
+ 
++	/*
++	 * iPhone 4 BCM4329: the CIS carries no FUNCE tuples, so max_blksize
++	 * stays 0 and every CMD53 is built with blksz 0 (WARN in
++	 * mmc_io_rw_extended, si_attach fails). Default to the 512-byte
++	 * byte-mode maximum; dhd then sets F1=64 / F2=512 itself.
++	 */
++	if (!func->max_blksize) {
++		/* Broadcom: F1 (backplane) takes at most 64-byte blocks, F2 512
++		 * (as brcmfmac SDIO_FUNC1/2_BLOCKSIZE). 512 on F1 made a 468-byte
++		 * byte-mode nvram write fail with a CRC error (-84). */
++		func->max_blksize = (card->cis.vendor == 0x02d0 && fn == 1) ? 64 : 512;
++		pr_info("%s: function %u: no CIS max block size, using %u\n",
++			mmc_hostname(card->host), fn, func->max_blksize);
++	}
++
++	/* No FUNCE either -> enable_timeout 0 = one 10 ms tick for the dongle
++	 * firmware to raise IORx (F2 "enable F2 failed: -62"). Use the
++	 * core's own SDIO 1.0 fallback (1 s). */
++	if (!func->enable_timeout)
++		func->enable_timeout = jiffies_to_msecs(HZ);
++
+ 	card->sdio_func[fn - 1] = func;
+ 
+ 	return 0;
+@@ -328,6 +349,19 @@ static unsigned mmc_sdio_get_max_clock(struct mmc_card *card)
+ 	if (card->type == MMC_TYPE_SD_COMBO)
+ 		max_dtr = min(max_dtr, mmc_sd_get_max_clock(card));
+ 
++	/*
++	 * iPhone 4 BCM4329 ("nocis" firmware build) reports no usable
++	 * TPLFE_MAX_TRAN_SPEED: max_dtr came back below f_min and the core
++	 * switched the SD clock off (0 Hz) -> every later CMD52 timed out.
++	 * Fall back to the SDIO full-speed default.
++	 */
++	if (max_dtr < card->host->f_min) {
++		pr_info("%s: CIS max_dtr %u Hz unusable (hs=%d), using 25 MHz\n",
++			mmc_hostname(card->host), max_dtr,
++			mmc_card_highspeed(card) ? 1 : 0);
++		max_dtr = 25000000;
++	}
++
+ 	return max_dtr;
+ }
+ 
+diff --git a/drivers/mmc/core/sdio_irq.c b/drivers/mmc/core/sdio_irq.c
+index 03ead028..eb376c25 100644
+--- a/drivers/mmc/core/sdio_irq.c
++++ b/drivers/mmc/core/sdio_irq.c
+@@ -81,6 +81,8 @@ static int sdio_irq_thread(void *_host)
+ 	struct mmc_host *host = _host;
+ 	struct sched_param param = { .sched_priority = 1 };
+ 	unsigned long period, idle_period;
++	unsigned long brake_jiffy = 0;
++	unsigned int brake_count = 0;
+ 	int ret;
+ 
+ 	sched_setscheduler(current, SCHED_FIFO, &param);
+@@ -129,6 +131,40 @@ static int sdio_irq_thread(void *_host)
+ 			set_current_state(TASK_RUNNING);
+ 		}
+ 
++		/*
++		 * iPhone 4 (A4 SDHCI + BCM4329): the host raises card
++		 * interrupts with nothing pending in CCCR INTx (e.g. while
++		 * the dongle firmware boots). Re-arming at once turns that
++		 * into a ~250k/s storm in this RT thread that starves dhd
++		 * and Android. Back off one tick when nothing was pending.
++		 */
++		if (ret == 0 && (host->caps & MMC_CAP_SDIO_IRQ)) {
++			set_current_state(TASK_UNINTERRUPTIBLE);
++			if (!kthread_should_stop())
++				schedule_timeout(1);
++			set_current_state(TASK_RUNNING);
++		}
++
++		/*
++		 * Storm brake: a function handler that defers the real
++		 * acknowledge to a normal-priority thread (dhd) leaves the
++		 * card IRQ asserted; this RT thread would then re-enter
++		 * forever and that thread never runs. More than 64 IRQs in
++		 * one jiffy -> yield a tick.
++		 */
++		if (host->caps & MMC_CAP_SDIO_IRQ) {
++			if (brake_jiffy != jiffies) {
++				brake_jiffy = jiffies;
++				brake_count = 0;
++			} else if (++brake_count > 64) {
++				set_current_state(TASK_UNINTERRUPTIBLE);
++				if (!kthread_should_stop())
++					schedule_timeout(1);
++				set_current_state(TASK_RUNNING);
++				brake_count = 0;
++			}
++		}
++
+ 		/*
+ 		 * Adaptive polling frequency based on the assumption
+ 		 * that an interrupt will be closely followed by more.
+diff --git a/drivers/net/wireless/bcm4329/Makefile b/drivers/net/wireless/bcm4329/Makefile
+index baa10823..56255244 100644
+--- a/drivers/net/wireless/bcm4329/Makefile
++++ b/drivers/net/wireless/bcm4329/Makefile
+@@ -3,10 +3,10 @@ DHDCFLAGS = -DLINUX -DBCMDRIVER -DBCMDONGLEHOST -DDHDTHREAD -DBCMWPA2         \
+ 	-DUNRELEASEDCHIP -Dlinux -DDHD_SDALIGN=64 -DMAX_HDR_READ=64           \
+ 	-DDHD_FIRSTREAD=64 -DDHD_GPL -DDHD_SCHED -DBDC -DTOE -DDHD_BCMEVENTS  \
+ 	-DSHOW_EVENTS -DBCMSDIO -DDHD_GPL -DBCMLXSDMMC -DBCMPLATFORM_BUS      \
+-	-Wall -Wstrict-prototypes -Werror -DOOB_INTR_ONLY -DCUSTOMER_HW2      \
+-	-DDHD_USE_STATIC_BUF -DMMC_SDIO_ABORT -DDHD_DEBUG_TRAP -DSOFTAP       \
++	-Wall -Wstrict-prototypes -Wno-array-bounds -DCUSTOMER_HW2      \
++	-DMMC_SDIO_ABORT -DDHD_DEBUG_TRAP -DSOFTAP -DSDIO_ISR_THREAD       \
+ 	-DEMBEDDED_PLATFORM -DARP_OFFLOAD_SUPPORT -DPKT_FILTER_SUPPORT        \
+-	-DGET_CUSTOM_MAC_ENABLE -DSET_RANDOM_MAC_SOFTAP -DCSCAN -DHW_OOB      \
++	-DGET_CUSTOM_MAC_ENABLE -DSET_RANDOM_MAC_SOFTAP -DCSCAN      \
+ 	-DKEEP_ALIVE -DPNO_SUPPORT                                            \
+ 	-Idrivers/net/wireless/bcm4329 -Idrivers/net/wireless/bcm4329/include -Os
+ 
+diff --git a/drivers/net/wireless/bcm4329/dhd_cdc.c b/drivers/net/wireless/bcm4329/dhd_cdc.c
+index 4bec0b60..42e3c097 100644
+--- a/drivers/net/wireless/bcm4329/dhd_cdc.c
++++ b/drivers/net/wireless/bcm4329/dhd_cdc.c
+@@ -394,6 +394,7 @@ dhd_prot_hdrpull(dhd_pub_t *dhd, int *ifidx, void *pktbuf)
+ {
+ #ifdef BDC
+ 	struct bdc_header *h;
++	uint bdc_extra;
+ #endif
+ 
+ 	DHD_TRACE(("%s: Enter\n", __FUNCTION__));
+@@ -415,11 +416,26 @@ dhd_prot_hdrpull(dhd_pub_t *dhd, int *ifidx, void *pktbuf)
+ 		return BCME_ERROR;
+ 	}
+ 
+-	if (((h->flags & BDC_FLAG_VER_MASK) >> BDC_FLAG_VER_SHIFT) != BDC_PROTO_VER) {
++	/* iPhone 4: Apple's 4.221 (proptxstatus) firmware sends BDC v2 headers,
++	 * where the 4th byte is the length (in 4-byte words) of TLV signalling
++	 * that follows the header. Accept v1 and v2; skip the v2 TLVs. */
++	switch ((h->flags & BDC_FLAG_VER_MASK) >> BDC_FLAG_VER_SHIFT) {
++	case BDC_PROTO_VER:
++		bdc_extra = 0;
++		break;
++	case 2:
++		bdc_extra = (uint)h->rssi << 2;	/* v2: dataOffset */
++		break;
++	default:
+ 		DHD_ERROR(("%s: non-BDC packet received, flags 0x%x\n",
+ 		           dhd_ifname(dhd, *ifidx), h->flags));
+ 		return BCME_ERROR;
+ 	}
++	if (PKTLEN(dhd->osh, pktbuf) < BDC_HEADER_LEN + bdc_extra) {
++		DHD_ERROR(("%s: BDC v2 data offset %u beyond packet (%d)\n",
++		           dhd_ifname(dhd, *ifidx), bdc_extra, PKTLEN(dhd->osh, pktbuf)));
++		return BCME_ERROR;
++	}
+ 
+ 	if (h->flags & BDC_FLAG_SUM_GOOD) {
+ 		DHD_INFO(("%s: BDC packet received with good rx-csum, flags 0x%x\n",
+@@ -429,7 +445,7 @@ dhd_prot_hdrpull(dhd_pub_t *dhd, int *ifidx, void *pktbuf)
+ 
+ 	PKTSETPRIO(pktbuf, (h->priority & BDC_PRIORITY_MASK));
+ 
+-	PKTPULL(dhd->osh, pktbuf, BDC_HEADER_LEN);
++	PKTPULL(dhd->osh, pktbuf, BDC_HEADER_LEN + bdc_extra);
+ #endif /* BDC */
+ 
+ 	return 0;
+diff --git a/drivers/net/wireless/bcm4329/dhd_linux.c b/drivers/net/wireless/bcm4329/dhd_linux.c
+index 5f5b418a..5a5ab0d3 100644
+--- a/drivers/net/wireless/bcm4329/dhd_linux.c
++++ b/drivers/net/wireless/bcm4329/dhd_linux.c
+@@ -439,7 +439,7 @@ module_param_string(iface_name, iface_name, IFNAMSIZ, 0);
+ int dhd_ioctl_timeout_msec = IOCTL_RESP_TIMEOUT;
+ 
+ /* Idle timeout for backplane clock */
+-int dhd_idletime = DHD_IDLETIME_TICKS;
++int dhd_idletime = 0;	/* iPhone 4: idle clock-off never wakes (F1 0x1000e -110 -> HANG + IRQ storm) */
+ module_param(dhd_idletime, int, 0);
+ 
+ /* Use polling */
+@@ -2631,7 +2631,7 @@ dhd_module_cleanup(void)
+ 	dhd_customer_gpio_wlan_ctrl(WLAN_POWER_OFF);
+ }
+ 
+-static int __init
++static int
+ dhd_module_init(void)
+ {
+ 	int error;
+@@ -2713,7 +2713,30 @@ fail_0:
+ 	return error;
+ }
+ 
+-module_init(dhd_module_init);
++/*
++ * iPhone 4: run after the A4 SDIO host (device_initcall), and in its own
++ * thread: dhd_module_init blocks up to 12 s waiting for the card, and a
++ * failed probe once wedged the initcall thread for good (no userspace, no
++ * adb). Wi-Fi trouble must never stop Android from booting.
++ */
++#include <linux/kthread.h>
++static int dhd_module_init_thread(void *unused)
++{
++	extern void a4_wlan_hold_reset(void);
++	int err = dhd_module_init();
++	printk(KERN_INFO "dhd_module_init (async) returned %d\n", err);
++	/* A failed bring-up left the chip asserting its SDIO interrupt (DAT1 low)
++	 * -> ~380k IRQ/s storm that starved Android. Park the chip in reset. */
++	if (err)
++		a4_wlan_hold_reset();
++	return 0;
++}
++static int __init dhd_module_init_async(void)
++{
++	struct task_struct *t = kthread_run(dhd_module_init_thread, NULL, "dhd_init");
++	return IS_ERR(t) ? PTR_ERR(t) : 0;
++}
++late_initcall(dhd_module_init_async);
+ module_exit(dhd_module_cleanup);
+ 
+ /*
+diff --git a/drivers/net/wireless/bcm4329/dhd_sdio.c b/drivers/net/wireless/bcm4329/dhd_sdio.c
+index e9093e81..cfd09fb0 100644
+--- a/drivers/net/wireless/bcm4329/dhd_sdio.c
++++ b/drivers/net/wireless/bcm4329/dhd_sdio.c
+@@ -1665,7 +1665,9 @@ dhdsdio_membytes(dhd_bus_t *bus, bool write, uint32 address, uint8 *data, uint s
+ 		          __FUNCTION__, (write ? "write" : "read"), dsize, sdaddr,
+ 		          (address & SBSDIO_SBWINDOW_MASK)));
+ 		if ((bcmerror = bcmsdh_rwdata(bus->sdh, write, sdaddr, data, dsize))) {
+-			DHD_ERROR(("%s: membytes transfer failed\n", __FUNCTION__));
++			DHD_ERROR(("%s: membytes transfer failed: err %d, %s %d bytes at 0x%08x (window 0x%08x)\n",
++			           __FUNCTION__, bcmerror, write ? "write" : "read", dsize, sdaddr,
++			           address & SBSDIO_SBWINDOW_MASK));
+ 			break;
+ 		}
+ 
+@@ -1729,7 +1731,8 @@ dhdsdio_readshared(dhd_bus_t *bus, sdpcm_shared_t *sh)
+ 	sh->console_addr = ltoh32(sh->console_addr);
+ 	sh->msgtrace_addr = ltoh32(sh->msgtrace_addr);
+ 
+-	if ((sh->flags & SDPCM_SHARED_VERSION_MASK) != SDPCM_SHARED_VERSION) {
++	if ((sh->flags & SDPCM_SHARED_VERSION_MASK) < 1 ||
++	    (sh->flags & SDPCM_SHARED_VERSION_MASK) > 3) {	/* A4: Apple 4.221 fw = v3 */
+ 		DHD_ERROR(("%s: sdpcm_shared version %d in dhd "
+ 		           "is different than sdpcm_shared version %d in dongle\n",
+ 		           __FUNCTION__, SDPCM_SHARED_VERSION,
+@@ -1853,6 +1856,69 @@ done:
+ 
+ 	return bcmerror;
+ }
++
++/* iPhone 4 bring-up: print the dongle's own console ring (hndrte_cons_t.log)
++ * so a firmware that never signals F2 ready tells us why. */
++static void
++a4_dump_dongle_console(dhd_bus_t *bus)
++{
++	sdpcm_shared_t sh;
++	uint32 hdr[3];		/* hndrte_log_t: buf, buf_size, idx */
++	uint32 size, idx, i, start;
++	char *buf, *line;
++
++	static uint32 a4_cons_addr;
++	uint32 raw[8];
++
++	DHD_ERROR(("A4 dongle: reading sdpcm_shared\n"));
++	if (dhdsdio_membytes(bus, FALSE, 0x30830, (uint8 *)raw, sizeof(raw)) >= 0)
++		DHD_ERROR(("A4 dongle: raw shared @0x30830: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++		           raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]));
++	if (dhdsdio_readshared(bus, &sh) < 0) {
++		DHD_ERROR(("A4 dongle console: sdpcm_shared invalid, using cached console 0x%x\n",
++		           a4_cons_addr));
++		memset(&sh, 0, sizeof(sh));
++		sh.console_addr = a4_cons_addr;
++	} else {
++		a4_cons_addr = sh.console_addr;
++		if (sh.flags & SDPCM_SHARED_TRAP)
++			dhdsdio_checkdied(bus, NULL, 0);
++	}
++	DHD_ERROR(("A4 dongle: shared flags 0x%x console_addr 0x%x trap_addr 0x%x\n",
++	           sh.flags, sh.console_addr, sh.trap_addr));
++	if (!sh.console_addr ||
++	    dhdsdio_membytes(bus, FALSE, sh.console_addr + 8, (uint8 *)hdr, sizeof(hdr)) < 0) {
++		DHD_ERROR(("A4 dongle console: header read failed\n"));
++		return;
++	}
++	size = ltoh32(hdr[1]); idx = ltoh32(hdr[2]);
++	DHD_ERROR(("A4 dongle console: buf 0x%x size %u idx %u\n", ltoh32(hdr[0]), size, idx));
++	if (!size || size > 8192 || idx >= size)
++		return;
++	buf = MALLOC(bus->dhd->osh, size + 1);
++	if (!buf)
++		return;
++	DHD_ERROR(("A4 dongle console: reading %u bytes\n", size));
++	if (dhdsdio_membytes(bus, FALSE, ltoh32(hdr[0]), (uint8 *)buf, size) >= 0) {
++		/* ring: oldest data starts at idx; rotate so it reads in order */
++		char *lin = MALLOC(bus->dhd->osh, size + 1);
++		if (lin) {
++			for (i = 0, start = idx; i < size; i++)
++				lin[i] = buf[(start + i) % size];
++			lin[size] = '\0';
++			for (line = lin, i = 0; i <= size; i++) {
++				if (lin[i] == '\n' || lin[i] == '\0') {
++					lin[i] = '\0';
++					if (*line)
++						printk(KERN_ERR "DONGLE: %s\n", line);
++					line = &lin[i + 1];
++				}
++			}
++			MFREE(bus->dhd->osh, lin, size + 1);
++		}
++	}
++	MFREE(bus->dhd->osh, buf, size + 1);
++}
+ #endif /* DHD_DEBUG_TRAP */
+ 
+ #ifdef DHD_DEBUG
+@@ -2808,6 +2874,12 @@ dhd_bus_init(dhd_pub_t *dhdp, bool enforce_mutex)
+ 
+ 
+ 	else {
++		DHD_ERROR(("%s: F2 never ready: enable 0x%02x ready 0x%02x after %uus\n",
++		           __FUNCTION__, enable, ready, tmo.elapsed));
++#ifdef DHD_DEBUG_TRAP
++		dhdsdio_checkdied(bus, NULL, 0);
++		a4_dump_dongle_console(bus);
++#endif
+ 		/* Disable F2 again */
+ 		enable = SDIO_FUNC_ENABLE_1;
+ 		bcmsdh_cfg_write(bus->sdh, SDIO_FUNC_0, SDIOD_CCCR_IOEN, enable, NULL);
+@@ -4920,6 +4992,12 @@ dhdsdio_probe(uint16 venid, uint16 devid, uint16 bus_no, uint16 slot,
+ 
+ fail:
+ 	dhdsdio_release(bus, osh);
++	{
++		/* iPhone 4: a failed bring-up leaves the chip asserting its SDIO
++		 * interrupt -> IRQ storm. Park it in reset right away. */
++		extern void a4_wlan_hold_reset(void);
++		a4_wlan_hold_reset();
++	}
+ 	return NULL;
+ }
+ 
+@@ -5614,6 +5692,178 @@ err:
+ 	return bcmerror;
+ }
+ 
++/* iPhone 4 bring-up: compare chip RAM with the firmware file (was it written
++ * intact?) before the ARM is released. */
++static void
++a4_verify_download(dhd_bus_t *bus)
++{
++	void *image = dhd_os_open_image(bus->fw_path);
++	uint8 *f, *r;
++	int len, off = 0, bad = 0, first = -1, i;
++
++	if (!image) {
++		DHD_ERROR(("A4 verify: cannot reopen %s\n", bus->fw_path));
++		return;
++	}
++	f = MALLOC(bus->dhd->osh, MEMBLOCK);
++	r = MALLOC(bus->dhd->osh, MEMBLOCK);
++	if (f && r) {
++		while ((len = dhd_os_get_image_block((char *)f, MEMBLOCK, image)) > 0) {
++			if (dhdsdio_membytes(bus, FALSE, off, r, len)) {
++				DHD_ERROR(("A4 verify: readback failed at 0x%x\n", off));
++				bad = -1;
++				break;
++			}
++			for (i = 0; i < len; i++)
++				if (f[i] != r[i]) {
++					if (first < 0) {
++						first = off + i;
++						DHD_ERROR(("A4 verify: first mismatch @0x%x file %02x chip %02x\n",
++						           first, f[i], r[i]));
++					}
++					bad++;
++				}
++			off += len;
++		}
++		DHD_ERROR(("A4 verify: %d bytes checked, %d mismatches\n", off, bad));
++	}
++	if (f) MFREE(bus->dhd->osh, f, MEMBLOCK);
++	if (r) MFREE(bus->dhd->osh, r, MEMBLOCK);
++	dhd_os_close_image(image);
++}
++
++/* iPhone 4 bring-up: SDIO core + ARM state snapshot */
++static void
++a4_core_state(dhd_bus_t *bus, const char *tag)
++{
++	static const uint32 regs[] = {
++		0x18002000, 0x18002004, 0x18002020, 0x18002024, 0x18002028,
++		0x18002040, 0x18002044, 0x18002048, 0x1800204c, 0x18002f94,
++		0x18003f98, 0x18003f9c, 0x18002f98, 0x18002f9c };
++	static const char *names[] = {
++		"corectl", "corestat", "intstat", "hostmask", "intmask",
++		"tosbmb", "tohostmb", "tosbmbd", "tohostmbd", "sdio_intvec",
++		"arm_tmlow", "arm_tmhigh", "sdio_tmlow", "sdio_tmhigh" };
++	uint32 v[14];
++	int i;
++	uint8 ioen, iordy, intpend, inten;
++	static int enumerated;
++	uint32 base = (uint32)(uintptr)bus->regs;	/* dhd's own SDIO core address */
++
++	if (!enumerated) {
++		enumerated = 1;
++		printk(KERN_ERR "A4 enum: dhd bus->regs = 0x%08x\n", base);
++		for (i = 0; i < 0x14; i++) {
++			uint32 idh = 0xdeadbeef, idl = 0xdeadbeef;
++			dhdsdio_membytes(bus, FALSE, SI_ENUM_BASE + i * 0x1000 + 0xffc, (uint8 *)&idh, 4);
++			dhdsdio_membytes(bus, FALSE, SI_ENUM_BASE + i * 0x1000 + 0xff8, (uint8 *)&idl, 4);
++			printk(KERN_ERR "A4 enum: core @0x%08x sbidhigh %08x (id 0x%03x rev %u) sbidlow %08x\n",
++			       SI_ENUM_BASE + i * 0x1000, idh, (idh >> 4) & 0xfff,
++			       (idh & 0xf) | ((idh >> 24) & 0xf0), idl);
++		}
++	}
++	if (base >= 0x18000000 && base < 0x18100000) {
++		/* re-point the SDIO-core rows at the real core */
++		uint32 r2[14];
++		for (i = 0; i < 14; i++)
++			r2[i] = regs[i];
++		for (i = 0; i < 10; i++)
++			r2[i] = base + (regs[i] - 0x18002000);
++		r2[12] = base + 0xf98; r2[13] = base + 0xf9c;
++		for (i = 0; i < 14; i++) {
++			v[i] = 0xdeadbeef;
++			dhdsdio_membytes(bus, FALSE, r2[i], (uint8 *)&v[i], 4);
++			printk(KERN_ERR "A4 state %s: real %-10s %08x = %08x\n", tag, names[i], r2[i], v[i]);
++		}
++	}
++
++	for (i = 0; i < 14; i++) {
++		v[i] = 0xdeadbeef;
++		dhdsdio_membytes(bus, FALSE, regs[i], (uint8 *)&v[i], 4);
++	}
++	ioen = bcmsdh_cfg_read(bus->sdh, SDIO_FUNC_0, SDIOD_CCCR_IOEN, NULL);
++	iordy = bcmsdh_cfg_read(bus->sdh, SDIO_FUNC_0, SDIOD_CCCR_IORDY, NULL);
++	inten = bcmsdh_cfg_read(bus->sdh, SDIO_FUNC_0, SDIOD_CCCR_INTEN, NULL);
++	intpend = bcmsdh_cfg_read(bus->sdh, SDIO_FUNC_0, SDIOD_CCCR_INTPEND, NULL);
++	printk(KERN_ERR "A4 state %s: ioen %02x iordy %02x inten %02x intpend %02x\n",
++	       tag, ioen, iordy, inten, intpend);
++	for (i = 0; i < 14; i++)
++		printk(KERN_ERR "A4 state %s: %-10s %08x = %08x\n", tag, names[i], regs[i], v[i]);
++}
++
++/* After ARM release: when does the chip stop answering, and does the
++ * firmware ever post its sdpcm_shared pointer (last RAM word)? */
++static void
++a4_probe_after_start(dhd_bus_t *bus)
++{
++	static const int ms[] = { 0, 100, 200 };	/* A4: F2 test (t==500) and state dumps disabled: dhd does F2 itself */
++	int i, err, t = 0;
++	uint8 clk, iordy, intpend;
++	uint32 last, ist, tohost;
++
++	for (i = 0; i < (int)(sizeof(ms) / sizeof(ms[0])); i++) {
++		if (ms[i] > t) { OSL_DELAY((ms[i] - t) * 1000); t = ms[i]; }
++		err = 0;
++		clk = bcmsdh_cfg_read(bus->sdh, SDIO_FUNC_1, SBSDIO_FUNC1_CHIPCLKCSR, &err);
++		last = 0xdeadbeef;
++		if (!err)
++			err = dhdsdio_membytes(bus, FALSE, bus->ramsize - 4, (uint8 *)&last, 4);
++		iordy = bcmsdh_cfg_read(bus->sdh, SDIO_FUNC_0, SDIOD_CCCR_IORDY, NULL);
++		intpend = bcmsdh_cfg_read(bus->sdh, SDIO_FUNC_0, SDIOD_CCCR_INTPEND, NULL);
++		ist = tohost = 0xdeadbeef;
++		dhdsdio_membytes(bus, FALSE, SI_ENUM_BASE + 0x2000 + 0x20, (uint8 *)&ist, 4);
++		DHD_ERROR(("A4 after ARM start +%dms: clkcsr 0x%02x lastword 0x%08x err %d"
++		           " iordy 0x%02x intpend 0x%02x sdio_intstatus 0x%08x tohostmbox 0x%08x\n",
++		           t, clk, ltoh32(last), err, iordy, intpend, ist, tohost));
++		if (t == 200 || t == 900) {
++			DHD_ERROR(("A4 dump begin +%dms\n", t));
++			a4_dump_dongle_console(bus);
++			DHD_ERROR(("A4 dump end +%dms\n", t));
++		}
++		if (t == 500) {
++			a4_core_state(bus, "preF2");
++			/* own F2 bring-up, like dhdsdio_bus_init, before any storm */
++			uint32 mb = htol32(SDPCM_PROT_VERSION << SMB_DATA_VERSION_SHIFT);
++			int w, e1 = 0, e2;
++			uint8 c2;
++			bcmsdh_cfg_write(bus->sdh, SDIO_FUNC_1, SBSDIO_FUNC1_CHIPCLKCSR,
++			                 SBSDIO_HT_AVAIL_REQ | SBSDIO_FORCE_HT, &e1);
++			e2 = dhdsdio_membytes(bus, TRUE, (uint32)(uintptr)bus->regs + 0x48, (uint8 *)&mb, 4);
++			bcmsdh_cfg_write(bus->sdh, SDIO_FUNC_0, SDIOD_CCCR_IOEN,
++			                 SDIO_FUNC_ENABLE_1 | SDIO_FUNC_ENABLE_2, NULL);
++			for (w = 0; w < 100; w++) {
++				iordy = bcmsdh_cfg_read(bus->sdh, SDIO_FUNC_0, SDIOD_CCCR_IORDY, NULL);
++				if (iordy & SDIO_FUNC_ENABLE_2)
++					break;
++				OSL_DELAY(2000);
++			}
++			c2 = bcmsdh_cfg_read(bus->sdh, SDIO_FUNC_1, SBSDIO_FUNC1_CHIPCLKCSR, NULL);
++			{
++				uint32 cc = 0xdeadbeef;
++				uint8 ioen = bcmsdh_cfg_read(bus->sdh, SDIO_FUNC_0, SDIOD_CCCR_IOEN, NULL);
++				dhdsdio_membytes(bus, FALSE, SI_ENUM_BASE + 0x2000, (uint8 *)&cc, 4);
++				DHD_ERROR(("A4 own F2: ioen 0x%02x sdio corecontrol 0x%08x\n", ioen, cc));
++			}
++			ist = 0xdeadbeef;
++			dhdsdio_membytes(bus, FALSE, SI_ENUM_BASE + 0x2000 + 0x20, (uint8 *)&ist, 4);
++			DHD_ERROR(("A4 own F2: clkwr err %d mbox err %d iordy 0x%02x after %d ms clkcsr 0x%02x intstatus 0x%08x\n",
++			           e1, e2, iordy, w * 2, c2, ist));
++			a4_core_state(bus, "postF2");
++			/* toggle F2 once more, raw CMD52 via sdio_f0 path is not available:
++			 * use bcmsdh (sdio_disable_func / sdio_enable_func) */
++			bcmsdh_cfg_write(bus->sdh, SDIO_FUNC_0, SDIOD_CCCR_IOEN, SDIO_FUNC_ENABLE_1, NULL);
++			OSL_DELAY(10000);
++			bcmsdh_cfg_write(bus->sdh, SDIO_FUNC_0, SDIOD_CCCR_IOEN,
++			                 SDIO_FUNC_ENABLE_1 | SDIO_FUNC_ENABLE_2, NULL);
++			OSL_DELAY(100000);
++			a4_core_state(bus, "toggleF2");
++			/* back to F1 only so dhd's own init starts from the usual state */
++			bcmsdh_cfg_write(bus->sdh, SDIO_FUNC_0, SDIOD_CCCR_IOEN, SDIO_FUNC_ENABLE_1, NULL);
++			t += w * 2;
++		}
++	}
++}
++
+ static int
+ _dhdsdio_download_firmware(struct dhd_bus *bus)
+ {
+@@ -5677,12 +5927,16 @@ _dhdsdio_download_firmware(struct dhd_bus *bus)
+ 		DHD_ERROR(("%s: dongle nvram file download failed\n", __FUNCTION__));
+ 	}
+ 
++	a4_verify_download(bus);
++
+ 	/* Take arm out of reset */
+ 	if (dhdsdio_download_state(bus, FALSE)) {
+ 		DHD_ERROR(("%s: error getting out of ARM core reset\n", __FUNCTION__));
+ 		goto err;
+ 	}
+ 
++	a4_probe_after_start(bus);
++
+ 	bcmerror = 0;
+ 
+ err:
+diff --git a/drivers/net/wireless/bcm4329/include/bcmsdh_sdmmc.h b/drivers/net/wireless/bcm4329/include/bcmsdh_sdmmc.h
+index 4e6d1b5b..4bf41f6c 100644
+--- a/drivers/net/wireless/bcm4329/include/bcmsdh_sdmmc.h
++++ b/drivers/net/wireless/bcm4329/include/bcmsdh_sdmmc.h
+@@ -27,7 +27,9 @@
+ #ifndef __BCMSDH_SDMMC_H__
+ #define __BCMSDH_SDMMC_H__
+ 
+-#define sd_err(x)
++/* iPhone 4 bring-up: keep SDIO error prints (sd_msglevel bit 0) */
++extern uint sd_msglevel;
++#define sd_err(x) do { if (sd_msglevel & 0x01) printk x; } while (0)
+ #define sd_trace(x)
+ #define sd_info(x)
+ #define sd_debug(x)
+diff --git a/drivers/net/wireless/bcm4329/wl_iw.c b/drivers/net/wireless/bcm4329/wl_iw.c
+index 434e584f..d02eb3d9 100644
+--- a/drivers/net/wireless/bcm4329/wl_iw.c
++++ b/drivers/net/wireless/bcm4329/wl_iw.c
+@@ -5292,12 +5292,14 @@ wl_iw_set_wpaauth(
+ 				"we're a WPS enrollee\n", dev->name, __FUNCTION__));
+ 			if ((error = dev_wlc_intvar_set(dev, "is_WPS_enrollee", TRUE))) {
+ 				WL_ERROR(("Failed to set iovar is_WPS_enrollee\n"));
+-				return error;
++	/* iPhone 4: minioctl fw has no is_WPS_enrollee; not fatal */
++				error = 0;
+ 			}
+ 		} else if (val) {
+ 			if ((error = dev_wlc_intvar_set(dev, "is_WPS_enrollee", FALSE))) {
+ 				WL_ERROR(("Failed to clear iovar is_WPS_enrollee\n"));
+-				return error;
++	/* iPhone 4: minioctl fw has no is_WPS_enrollee; not fatal */
++				error = 0;
+ 			}
+ 		}
+ 
+@@ -5354,8 +5356,15 @@ wl_iw_set_wpaauth(
+ 			val = 2;
+ 		else
+ 			error = 1;
+-		if (!error && (error = dev_wlc_intvar_set(dev, "auth", val)))
+-			return error;
++		/* iPhone 4: Apple's "minioctl" 4.221 fw lacks the "auth" iovar;
++		 * fall back to the plain WLC_SET_AUTH ioctl */
++		if (!error && dev_wlc_intvar_set(dev, "auth", val)) {
++			int v = htod32(val);
++			if ((error = dev_wlc_ioctl(dev, WLC_SET_AUTH, &v, sizeof(v)))) {
++				WL_ERROR(("%s: WLC_SET_AUTH %d failed %d\n", __FUNCTION__, val, error));
++				return error;
++			}
++		}
+ 		break;
+ 
+ 	case IW_AUTH_WPA_ENABLED:
+@@ -5409,7 +5418,8 @@ wl_iw_set_wpaauth(
+ 			iw->privacy_invoked = FALSE;
+ 			if ((error = dev_wlc_intvar_set(dev, "is_WPS_enrollee", FALSE))) {
+ 				WL_WSEC(("Failed to clear iovar is_WPS_enrollee\n"));
+-				return error;
++	/* iPhone 4: minioctl fw has no is_WPS_enrollee; not fatal */
++				error = 0;
+ 			}
+ 		} else {
+ 			iw->privacy_invoked = TRUE;
+@@ -5420,12 +5430,14 @@ wl_iw_set_wpaauth(
+ 
+ 				if ((error = dev_wlc_intvar_set(dev, "is_WPS_enrollee", TRUE))) {
+ 					WL_WSEC(("Failed to set iovar is_WPS_enrollee\n"));
+-					return error;
++	/* iPhone 4: minioctl fw has no is_WPS_enrollee; not fatal */
++					error = 0;
+ 				}
+ 			} else {
+ 				if ((error = dev_wlc_intvar_set(dev, "is_WPS_enrollee", FALSE))) {
+ 					WL_WSEC(("Failed to clear iovar is_WPS_enrollee\n"));
+-					return error;
++	/* iPhone 4: minioctl fw has no is_WPS_enrollee; not fatal */
++					error = 0;
+ 				}
+ 			}
+ 		}
+diff --git a/drivers/usb/gadget/android.c b/drivers/usb/gadget/android.c
+index d109bfb0..2d96ab80 100644
+--- a/drivers/usb/gadget/android.c
++++ b/drivers/usb/gadget/android.c
+@@ -645,12 +645,14 @@ static struct android_usb_function accessory_function = {
+ 
+ static struct android_usb_function *supported_functions[] = {
+ 	&adb_function,
++#ifndef CONFIG_T4_ANDROID_RAM	/* T4: adb only (RAM Android, nothing else to export) */
+ 	&acm_function,
+ 	&mtp_function,
+ 	&ptp_function,
+ 	&rndis_function,
+ 	&mass_storage_function,
+ 	&accessory_function,
++#endif
+ 	NULL
+ };
+ 
+@@ -820,6 +822,10 @@ static ssize_t enable_store(struct device *pdev, struct device_attribute *attr,
+ 	struct android_dev *dev = dev_get_drvdata(pdev);
+ 	struct usb_composite_dev *cdev = dev->cdev;
+ 	int enabled = 0;
++	int ret;
++
++	if (!cdev)
++		return -ENODEV;
+ 
+ 	sscanf(buff, "%d", &enabled);
+ 	if (enabled && !dev->enabled) {
+@@ -830,9 +836,16 @@ static ssize_t enable_store(struct device *pdev, struct device_attribute *attr,
+ 		cdev->desc.bDeviceClass = device_desc.bDeviceClass;
+ 		cdev->desc.bDeviceSubClass = device_desc.bDeviceSubClass;
+ 		cdev->desc.bDeviceProtocol = device_desc.bDeviceProtocol;
+-		usb_add_config(cdev, &android_config_driver,
++		ret = usb_add_config(cdev, &android_config_driver,
+ 					android_bind_config);
+-		usb_gadget_connect(cdev->gadget);
++		if (ret)
++			return ret;
++		ret = usb_gadget_connect(cdev->gadget);
++		if (ret) {
++			usb_remove_config(cdev, &android_config_driver);
++			pr_err("android_usb: connect failed %d\n", ret);
++			return ret;
++		}
+ 		dev->enabled = true;
+ 	} else if (!enabled && dev->enabled) {
+ 		usb_gadget_disconnect(cdev->gadget);
+diff --git a/drivers/usb/gadget/s3c-hsotg.c b/drivers/usb/gadget/s3c-hsotg.c
+index 337eb57d..8e186441 100644
+--- a/drivers/usb/gadget/s3c-hsotg.c
++++ b/drivers/usb/gadget/s3c-hsotg.c
+@@ -306,7 +306,7 @@ static void s3c_hsotg_ctrl_epint(struct s3c_hsotg *hsotg,
+  * s3c_hsotg_init_fifo - initialise non-periodic FIFOs
+  * @hsotg: The device instance.
+  */
+-static void s3c_hsotg_init_fifo(struct s3c_hsotg *hsotg)
++static int s3c_hsotg_init_fifo(struct s3c_hsotg *hsotg)
+ {
+ 	unsigned int ep;
+ 	unsigned int addr;
+@@ -321,6 +321,28 @@ static void s3c_hsotg_init_fifo(struct s3c_hsotg *hsotg)
+ 		hsotg->regs + S3C_GNPTXFSIZ);
+ 	*/
+ 
++#ifdef CONFIG_CPU_S5L8930
++	/* A4: only 0x680 (1664) words of FIFO RAM (GHWCFG3[31:16]):
++	 * RX 512, NPTX 128 @512, then TX FIFOs 1..8 of 128 words @640. */
++	if ((readl(hsotg->regs + 0x4C) >> 16) < 0x680) {
++		dev_err(hsotg->dev, "%s: FIFO RAM too small (GHWCFG3=%08x)\n",
++			__func__, readl(hsotg->regs + 0x4C));
++		return -ENOSPC;
++	}
++	writel(512, hsotg->regs + S3C_GRXFSIZ);
++	writel(S3C_GNPTXFSIZ_NPTxFStAddr(512) |
++	       S3C_GNPTXFSIZ_NPTxFDep(128),
++	       hsotg->regs + S3C_GNPTXFSIZ);
++	addr = 512 + 128;
++	size = 128;
++	for (ep = 1; ep <= 8; ep++) {
++		val = addr;
++		val |= size << S3C_DPTXFSIZn_DPTxFSize_SHIFT;
++		addr += size;
++
++		writel(val, hsotg->regs + S3C_DPTXFSIZn(ep));
++	}
++#else
+ 	/* set FIFO sizes to 2048/1024 */
+ 
+ 	writel(2048, hsotg->regs + S3C_GRXFSIZ);
+@@ -347,6 +369,7 @@ static void s3c_hsotg_init_fifo(struct s3c_hsotg *hsotg)
+ 
+ 		writel(val, hsotg->regs + S3C_DPTXFSIZn(ep));
+ 	}
++#endif
+ 
+ 	/* according to p428 of the design guide, we need to ensure that
+ 	 * all fifos are flushed before continuing */
+@@ -354,24 +377,23 @@ static void s3c_hsotg_init_fifo(struct s3c_hsotg *hsotg)
+ 	writel(S3C_GRSTCTL_TxFNum(0x10) | S3C_GRSTCTL_TxFFlsh |
+ 	       S3C_GRSTCTL_RxFFlsh, hsotg->regs + S3C_GRSTCTL);
+ 
+-	/* wait until the fifos are both flushed */
+-	timeout = 100;
++	/* wait until the fifos are both flushed (bounded) */
++	timeout = 1000;
+ 	while (1) {
+ 		val = readl(hsotg->regs + S3C_GRSTCTL);
+ 
+ 		if ((val & (S3C_GRSTCTL_TxFFlsh | S3C_GRSTCTL_RxFFlsh)) == 0)
+-			break;
++			return 0;
+ 
+ 		if (--timeout == 0) {
+ 			dev_err(hsotg->dev,
+ 				"%s: timeout flushing fifos (GRSTCTL=%08x)\n",
+ 				__func__, val);
++			return -ETIMEDOUT;
+ 		}
+ 
+-		udelay(1);
++		udelay(25);
+ 	}
+-
+-	dev_dbg(hsotg->dev, "FIFOs reset, timeout at %d\n", timeout);
+ }
+ 
+ /**
+@@ -1733,9 +1755,10 @@ static void s3c_hsotg_txfifo_flush(struct s3c_hsotg *hsotg, unsigned int idx)
+ 			dev_err(hsotg->dev,
+ 				"%s: timeout flushing fifo (GRSTCTL=%08x)\n",
+ 				__func__, val);
++			return;
+ 		}
+ 
+-		udelay(1);
++		udelay(25);
+ 	}
+ }
+ 
+@@ -2542,9 +2565,10 @@ static int s3c_hsotg_corereset(struct s3c_hsotg *hsotg)
+ 	/* issue soft reset */
+ 	writel(S3C_GRSTCTL_CSftRst, hsotg->regs + S3C_GRSTCTL);
+ 
+-	timeout = 1000;
++	timeout = 10000;
+ 	do {
+ 		grstctl = readl(hsotg->regs + S3C_GRSTCTL);
++		udelay(25);
+ 	} while ((grstctl & S3C_GRSTCTL_CSftRst) && timeout-- > 0);
+ 
+ 	if (grstctl & S3C_GRSTCTL_CSftRst) {
+@@ -2552,11 +2576,12 @@ static int s3c_hsotg_corereset(struct s3c_hsotg *hsotg)
+ 		return -EINVAL;
+ 	}
+ 
+-	timeout = 1000;
++	timeout = 10000;
+ 
+ 	while (1) {
+ 		u32 grstctl = readl(hsotg->regs + S3C_GRSTCTL);
+ 
++		udelay(25);
+ 		if (timeout-- < 0) {
+ 			dev_info(hsotg->dev,
+ 				 "%s: reset failed, GRSTCTL=%08x\n",
+@@ -2571,6 +2596,8 @@ static int s3c_hsotg_corereset(struct s3c_hsotg *hsotg)
+ 	}
+ 
+ 	dev_dbg(hsotg->dev, "reset successful\n");
++	if (hsotg->plat->post_reset)
++		hsotg->plat->post_reset(hsotg->dev, hsotg->regs);
+ 	return 0;
+ }
+ 
+@@ -2626,14 +2653,18 @@ int usb_gadget_probe_driver(struct usb_gadget_driver *driver,
+ 	/* we must now enable ep0 ready for host detection and then
+ 	 * set configuration. */
+ 
+-	s3c_hsotg_corereset(hsotg);
++	ret = s3c_hsotg_corereset(hsotg);
++	if (ret)
++		goto err_bound;
+ 
+ 	/* set the PLL on, remove the HNP/SRP and set the PHY */
+ 	writel(S3C_GUSBCFG_PHYIf16 | S3C_GUSBCFG_TOutCal(7) |
+ 	       (0x5 << 10), hsotg->regs + S3C_GUSBCFG);
+ 
+ 	/* looks like soft-reset changes state of FIFOs */
+-	s3c_hsotg_init_fifo(hsotg);
++	ret = s3c_hsotg_init_fifo(hsotg);
++	if (ret)
++		goto err_bound;
+ 
+ 	__orr32(hsotg->regs + S3C_DCTL, S3C_DCTL_SftDiscon);
+ 
+@@ -2653,12 +2684,14 @@ int usb_gadget_probe_driver(struct usb_gadget_driver *driver,
+ 	       S3C_GINTSTS_ErlySusp,
+ 	       hsotg->regs + S3C_GINTMSK);
+ 
++#ifndef CONFIG_CPU_S5L8930
+ 	if (using_dma(hsotg))
+ 		writel(S3C_GAHBCFG_GlblIntrEn | S3C_GAHBCFG_DMAEn |
+ 		       S3C_GAHBCFG_HBstLen_Incr4,
+ 		       hsotg->regs + S3C_GAHBCFG);
+ 	else
+ 		writel(S3C_GAHBCFG_GlblIntrEn, hsotg->regs + S3C_GAHBCFG);
++#endif
+ 
+ 	/* Enabling INTknTXFEmpMsk here seems to be a big mistake, we end
+ 	 * up being flooded with interrupts if the host is polling the
+@@ -2725,6 +2758,18 @@ int usb_gadget_probe_driver(struct usb_gadget_driver *driver,
+ 		readl(hsotg->regs + S3C_DIEPCTL0),
+ 		readl(hsotg->regs + S3C_DOEPCTL0));
+ 
++#ifdef CONFIG_CPU_S5L8930
++	/* A4: clear global NAKs but STAY soft-disconnected; the host only
++	 * sees us once userspace enables the android gadget (pullup). Global
++	 * interrupts are enabled last. */
++	writel(S3C_DCTL_CGOUTNak | S3C_DCTL_CGNPInNAK | S3C_DCTL_SftDiscon,
++	       hsotg->regs + S3C_DCTL);
++	writel(using_dma(hsotg) ? (S3C_GAHBCFG_GlblIntrEn | S3C_GAHBCFG_DMAEn |
++				   S3C_GAHBCFG_HBstLen_Incr4) : S3C_GAHBCFG_GlblIntrEn,
++	       hsotg->regs + S3C_GAHBCFG);
++	msleep(4);
++	dev_info(hsotg->dev, "EP0 ready; userspace owns connect\n");
++#else
+ 	/* clear global NAKs */
+ 	writel(S3C_DCTL_CGOUTNak | S3C_DCTL_CGNPInNAK,
+ 	       hsotg->regs + S3C_DCTL);
+@@ -2734,12 +2779,17 @@ int usb_gadget_probe_driver(struct usb_gadget_driver *driver,
+ 
+ 	/* remove the soft-disconnect and let's go */
+ 	__bic32(hsotg->regs + S3C_DCTL, S3C_DCTL_SftDiscon);
++#endif
+ 
+ 	/* report to the user, and return */
+ 
+ 	dev_info(hsotg->dev, "bound driver %s\n", driver->driver.name);
+ 	return 0;
+ 
++err_bound:
++	if (driver->unbind)
++		driver->unbind(&hsotg->gadget);
++	device_del(&hsotg->gadget.dev);
+ err:
+ 	hsotg->driver = NULL;
+ 	hsotg->gadget.dev.driver = NULL;
+@@ -2782,8 +2832,22 @@ static int s3c_hsotg_gadget_getframe(struct usb_gadget *gadget)
+ 	return s3c_hsotg_read_frameno(to_hsotg(gadget));
+ }
+ 
++static int s3c_hsotg_pullup(struct usb_gadget *gadget, int is_on)
++{
++	struct s3c_hsotg *hsotg = container_of(gadget, struct s3c_hsotg, gadget);
++
++	if (hsotg->plat->pullup)
++		hsotg->plat->pullup(hsotg->dev, hsotg->regs, is_on);
++	else if (is_on)
++		__bic32(hsotg->regs + S3C_DCTL, S3C_DCTL_SftDiscon);
++	else
++		__orr32(hsotg->regs + S3C_DCTL, S3C_DCTL_SftDiscon);
++	return 0;
++}
++
+ static struct usb_gadget_ops s3c_hsotg_gadget_ops = {
+ 	.get_frame	= s3c_hsotg_gadget_getframe,
++	.pullup		= s3c_hsotg_pullup,
+ };
+ 
+ /**
+@@ -2855,11 +2919,14 @@ static void __devinit s3c_hsotg_initep(struct s3c_hsotg *hsotg,
+  *
+  * Power up the phy, set the basic configuration and start the PHY.
+  */
+-static void s3c_hsotg_otgreset(struct s3c_hsotg *hsotg)
++static int s3c_hsotg_otgreset(struct s3c_hsotg *hsotg)
+ {
+ 	struct clk *xusbxti;
+ 	u32 pwr, osc;
+ 
++	if (hsotg->plat->phy_init)
++		return hsotg->plat->phy_init(hsotg->dev, hsotg->regs);
++
+ 	pwr = readl(S3C_PHYPWR);
+ 	pwr &= ~0x19;
+ 	writel(pwr, S3C_PHYPWR);
+@@ -2891,12 +2958,14 @@ static void s3c_hsotg_otgreset(struct s3c_hsotg *hsotg)
+ 	writel(S3C_RSTCON_PHY, S3C_RSTCON);
+ 	udelay(20);	/* at-least 10uS */
+ 	writel(0, S3C_RSTCON);
++	return 0;
+ }
+ 
+ 
+-static void s3c_hsotg_init(struct s3c_hsotg *hsotg)
++static int s3c_hsotg_init(struct s3c_hsotg *hsotg)
+ {
+ 	u32 cfg4;
++	int ret;
+ 
+ 	/* unmask subset of endpoint interrupts */
+ 
+@@ -2925,7 +2994,9 @@ static void s3c_hsotg_init(struct s3c_hsotg *hsotg)
+ 		readl(hsotg->regs + S3C_GRXFSIZ),
+ 		readl(hsotg->regs + S3C_GNPTXFSIZ));
+ 
+-	s3c_hsotg_init_fifo(hsotg);
++	ret = s3c_hsotg_init_fifo(hsotg);
++	if (ret)
++		return ret;
+ 
+ 	/* set the PLL on, remove the HNP/SRP and set the PHY */
+ 	writel(S3C_GUSBCFG_PHYIf16 | S3C_GUSBCFG_TOutCal(7) | (0x5 << 10),
+@@ -2941,6 +3012,7 @@ static void s3c_hsotg_init(struct s3c_hsotg *hsotg)
+ 
+ 	dev_info(hsotg->dev, "%s fifos\n",
+ 		 hsotg->dedicated_fifos ? "dedicated" : "shared");
++	return 0;
+ }
+ 
+ static void s3c_hsotg_dump(struct s3c_hsotg *hsotg)
+@@ -3358,14 +3430,6 @@ static int __devinit s3c_hsotg_probe(struct platform_device *pdev)
+ 
+ 	hsotg->irq = ret;
+ 
+-	ret = request_irq(ret, s3c_hsotg_irq, 0, dev_name(dev), hsotg);
+-	if (ret < 0) {
+-		dev_err(dev, "cannot claim IRQ\n");
+-		goto err_regs;
+-	}
+-
+-	dev_info(dev, "regs %p, irq %d\n", hsotg->regs, hsotg->irq);
+-
+ 	device_initialize(&hsotg->gadget.dev);
+ 
+ 	dev_set_name(&hsotg->gadget.dev, "gadget");
+@@ -3397,14 +3461,31 @@ static int __devinit s3c_hsotg_probe(struct platform_device *pdev)
+ 
+ 	s3c_hsotg_gate(pdev, true);
+ 
+-	s3c_hsotg_otgreset(hsotg);
+-	s3c_hsotg_corereset(hsotg);
+-	s3c_hsotg_init(hsotg);
++	ret = s3c_hsotg_otgreset(hsotg);
++	if (ret) {
++		dev_err(dev, "PHY init failed (%d)\n", ret);
++		goto err_hw;
++	}
++	ret = s3c_hsotg_corereset(hsotg);
++	if (ret)
++		goto err_hw;
++	ret = s3c_hsotg_init(hsotg);
++	if (ret)
++		goto err_hw;
+ 
+ 	/* initialise the endpoints now the core has been initialised */
+ 	for (epnum = 0; epnum < S3C_HSOTG_EPS; epnum++)
+ 		s3c_hsotg_initep(hsotg, &hsotg->eps[epnum], epnum);
+ 
++	/* only now that the core is quiet: no IRQ storm before init */
++	ret = request_irq(hsotg->irq, s3c_hsotg_irq, 0, dev_name(dev), hsotg);
++	if (ret < 0) {
++		dev_err(dev, "cannot claim IRQ\n");
++		goto err_hw;
++	}
++
++	dev_info(dev, "regs %p, irq %d\n", hsotg->regs, hsotg->irq);
++
+ 	s3c_hsotg_create_debug(hsotg);
+ 
+ 	s3c_hsotg_dump(hsotg);
+@@ -3412,6 +3493,11 @@ static int __devinit s3c_hsotg_probe(struct platform_device *pdev)
+ 	our_hsotg = hsotg;
+ 	return 0;
+ 
++err_hw:
++	if (hsotg->plat->phy_exit)
++		hsotg->plat->phy_exit(hsotg->dev, hsotg->regs);
++	clk_disable(hsotg->clk);
++	kfree(hsotg->ctrl_req);
+ err_regs:
+ 	iounmap(hsotg->regs);
+ 
+@@ -3433,7 +3519,11 @@ static int __devexit s3c_hsotg_remove(struct platform_device *pdev)
+ 
+ 	usb_gadget_unregister_driver(hsotg->driver);
+ 
++	if (hsotg->plat->phy_exit)
++		hsotg->plat->phy_exit(hsotg->dev, hsotg->regs);
++
+ 	free_irq(hsotg->irq, hsotg);
++	kfree(hsotg->ctrl_req);
+ 	iounmap(hsotg->regs);
+ 
+ 	release_resource(hsotg->regs_res);
+diff --git a/kernel/timeconst.pl b/kernel/timeconst.pl
+index eb51d76e..04612394 100644
+--- a/kernel/timeconst.pl
++++ b/kernel/timeconst.pl
+@@ -370,7 +370,7 @@ if ($hz eq '--can') {
+ 	}
+ 
+ 	@val = @{$canned_values{$hz}};
+-	if (!defined(@val)) {
++	if (!@val) {
+ 		@val = compute_values($hz);
+ 	}
+ 	output($hz, @val);
+diff --git a/arch/arm/mach-s5l8930/a4-sdio.c b/arch/arm/mach-s5l8930/a4-sdio.c
+new file mode 100644
+index 00000000..5073e60b
+--- /dev/null
++++ b/arch/arm/mach-s5l8930/a4-sdio.c
+@@ -0,0 +1,223 @@
++/*
++ * A4 (S5L8930) Wi-Fi SDIO host: the controller at PA 0x80000000 is a plain
++ * SDHCI 3.00 block (caps 0x69A530B0, PIO only), so we use the generic
++ * "sdhci" platform driver instead of sdhci-s3c (which pokes Samsung
++ * vendor registers this block does not have).
++ *
++ * Board bits (iOS device tree + openiBoot plat-a4/sdio.c):
++ *   clock gate 0x24 (clk "hsmmc" id 0), IRQ 0x26,
++ *   BCM4329 reset = GPIO 0x006 (pin cfg VA_GPIO+0x18: 0x212 low, 0x213 high),
++ *   openiBoot reset sequence: low 12 ms, high, wait 150 ms.
++ */
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/platform_device.h>
++#include <linux/delay.h>
++#include <linux/clk.h>
++#include <linux/err.h>
++#include <linux/io.h>
++#include <linux/mmc/host.h>
++#include <linux/timer.h>
++#include <linux/kernel_stat.h>
++#include <linux/mmc/sdhci-pltfm.h>
++#include <mach/map.h>
++#include <mach/irqs.h>
++#include "../../../drivers/mmc/host/sdhci.h"
++
++#define A4_WLAN_RESET_PIN	(VA_GPIO + 0x18)
++#define A4_PIN_OUT_LOW		0x212
++#define A4_PIN_OUT_HIGH		0x213
++
++static struct clk *a4_sdio_clk;
++
++/*
++ * PMU (Dialog D1815 on I2C0, 8-bit address 0xE8) GPIO defaults.
++ * iOS AppleD1815PMU::start applies the DT pmu "gpio-activate-defaults"
++ * (10 x {mask, val}) to PMU regs 0x50..0x59: reg = (reg & ~mask) | (val & mask).
++ * DFU/iBSS/openiboot never do, and without it the BCM4329 never answers CMD5
++ * (verified live: GPIO4 0x4b->0x49, GPIO8 0x09->0x0b => CMD5 R4 0xB0FFFF00).
++ * Table = n92ap 5.1.1 device tree. No Linux I2C driver exists for this
++ * controller, so this is a polled copy of tools/pmutool.c (openiboot i2c.c).
++ */
++#define A4_PMU_I2C_PA	0x83200000
++#define A4_PMU_ADDR	0xE8
++#define A4_PMU_GPIO0	0x50
++
++static const u8 a4_pmu_gpio_activate[10][2] = {
++	{0x00, 0x00}, {0x00, 0x00}, {0x00, 0x00}, {0x00, 0x00}, {0xff, 0x49},
++	{0x02, 0x00}, {0x00, 0x00}, {0xe2, 0x80}, {0x02, 0x02}, {0x00, 0x00},
++};
++
++static int a4_pmu_xfer(void __iomem *i2c, int write, u8 reg, u8 *buf, int len)
++{
++	u32 st = 0;
++	int i, t;
++
++	writel(readl(i2c + 0x0C), i2c + 0x0C);	/* clear stale status */
++	writel(A4_PMU_ADDR >> 1, i2c + 0x00);
++	writel(0, i2c + 0x14);
++	writel(reg, i2c + 0x10);
++	writel(len, i2c + 0x18);
++	if (write)
++		for (i = 0; i < len; i++)
++			writel(buf[i], i2c + 0x20);
++	writel((write ? 1 : 0) | 4, i2c + 0x24);
++	for (t = 0; t < 2000 && !(st = readl(i2c + 0x0C)); t++)
++		udelay(50);
++	if (!st)
++		return -ETIMEDOUT;
++	if (st & 0x20) {
++		writel(st, i2c + 0x0C);
++		return -EIO;
++	}
++	if (!write)
++		for (i = 0; i < len; i++)
++			buf[i] = readl(i2c + 0x20);
++	writel(st, i2c + 0x0C);
++	return 0;
++}
++
++static void a4_pmu_apply_gpio_defaults(struct device *dev)
++{
++	void __iomem *i2c = ioremap(A4_PMU_I2C_PA, 0x100);
++	u8 old, v;
++	int i, ret;
++
++	if (!i2c) {
++		dev_err(dev, "PMU: cannot map I2C0\n");
++		return;
++	}
++	for (i = 0; i < 10; i++) {
++		u8 mask = a4_pmu_gpio_activate[i][0], val = a4_pmu_gpio_activate[i][1];
++
++		if (!mask)
++			continue;
++		ret = a4_pmu_xfer(i2c, 0, A4_PMU_GPIO0 + i, &old, 1);
++		if (ret) {
++			dev_err(dev, "PMU: read gpio%d failed %d\n", i, ret);
++			continue;
++		}
++		v = (old & ~mask) | (val & mask);
++		if (v != old) {
++			ret = a4_pmu_xfer(i2c, 1, A4_PMU_GPIO0 + i, &v, 1);
++			dev_info(dev, "PMU gpio%d 0x%02x -> 0x%02x%s\n", i, old, v,
++				 ret ? " (write FAILED)" : "");
++		}
++	}
++	iounmap(i2c);
++}
++
++static int a4_sdio_init(struct sdhci_host *host, struct sdhci_pltfm_data *pdata)
++{
++	struct device *dev = mmc_dev(host->mmc);
++
++	a4_pmu_apply_gpio_defaults(dev);
++	msleep(20);
++
++	a4_sdio_clk = clk_get(dev, "hsmmc");
++	if (IS_ERR(a4_sdio_clk)) {
++		dev_err(dev, "no hsmmc clock\n");
++		return PTR_ERR(a4_sdio_clk);
++	}
++	clk_enable(a4_sdio_clk);
++
++	/* Pulse the BCM4329 reset line so it is fresh for enumeration. */
++	writel(A4_PIN_OUT_LOW, A4_WLAN_RESET_PIN);
++	mdelay(12);
++	writel(A4_PIN_OUT_HIGH, A4_WLAN_RESET_PIN);
++	msleep(150);
++
++	/* Soldered-down chip: never removed, no CD line to poll. */
++	host->mmc->caps |= MMC_CAP_NONREMOVABLE;
++	host->mmc->pm_caps |= MMC_PM_KEEP_POWER;
++
++	dev_info(dev, "A4 SDIO: caps 0x%08x ver 0x%04x prnsts 0x%08x\n",
++		 readl(host->ioaddr + SDHCI_CAPABILITIES),
++		 readw(host->ioaddr + SDHCI_HOST_VERSION),
++		 readl(host->ioaddr + SDHCI_PRESENT_STATE));
++	return 0;
++}
++
++/*
++ * Storm guard, independent of dhd's state: a wedged BCM4329 holds DAT1 low
++ * (SDIO card interrupt) and mmc0 fired ~380k IRQ/s, starving Android while
++ * dhd threads sat in D state. Firmware download (~4k single-block CMD53) stays well below 100k IRQ/s, so two
++ * consecutive seconds above 100k = park the chip in reset.
++ */
++#define A4_STORM_IRQS_PER_SEC	100000
++static struct timer_list a4_storm_timer;
++static unsigned int a4_storm_last, a4_storm_hits;
++static int a4_storm_tripped;
++
++static void a4_storm_check(unsigned long unused)
++{
++	unsigned int now = kstat_irqs_cpu(IRQ_HSMMC0, 0);
++	unsigned int rate = now - a4_storm_last;
++
++	a4_storm_last = now;
++	a4_storm_hits = rate > A4_STORM_IRQS_PER_SEC ? a4_storm_hits + 1 : 0;
++	if (a4_storm_hits >= 2 && !a4_storm_tripped) {
++		a4_storm_tripped = 1;
++		writel(A4_PIN_OUT_LOW, A4_WLAN_RESET_PIN);
++		printk(KERN_ERR "A4 SDIO: IRQ storm (%u/s) - WLAN chip held in reset\n", rate);
++		return;
++	}
++	mod_timer(&a4_storm_timer, jiffies + HZ);
++}
++
++/* Called by bcm4329 when its bring-up failed: hold WLAN in reset so the chip
++ * releases DAT1 (its SDIO interrupt) instead of storming the host. */
++void a4_wlan_hold_reset(void)
++{
++	writel(A4_PIN_OUT_LOW, A4_WLAN_RESET_PIN);
++	printk(KERN_WARNING "A4 SDIO: WLAN bring-up failed, chip held in reset\n");
++}
++
++static void a4_sdio_exit(struct sdhci_host *host)
++{
++	writel(A4_PIN_OUT_LOW, A4_WLAN_RESET_PIN);
++	if (!IS_ERR_OR_NULL(a4_sdio_clk)) {
++		clk_disable(a4_sdio_clk);
++		clk_put(a4_sdio_clk);
++	}
++}
++
++static struct sdhci_pltfm_data a4_sdio_pdata = {
++	/* NO_MULTIBLOCK: first multi-block CMD53 (firmware download) failed */
++	.quirks = SDHCI_QUIRK_BROKEN_DMA | SDHCI_QUIRK_BROKEN_ADMA |
++		  SDHCI_QUIRK_NO_MULTIBLOCK |
++		  SDHCI_QUIRK_BROKEN_CARD_DETECTION |
++		  SDHCI_QUIRK_BROKEN_TIMEOUT_VAL,
++	.init = a4_sdio_init,
++	.exit = a4_sdio_exit,
++};
++
++static struct resource a4_sdio_res[] = {
++	{
++		.start = PA_SDIO,
++		.end = PA_SDIO + 0x100 - 1,
++		.flags = IORESOURCE_MEM,
++	}, {
++		.start = IRQ_HSMMC0,
++		.end = IRQ_HSMMC0,
++		.flags = IORESOURCE_IRQ,
++	},
++};
++
++static struct platform_device a4_sdio_dev = {
++	.name = "sdhci",
++	.id = 0,	/* clk_get() matches clk "hsmmc" id 0 = gate 0x24 */
++	.resource = a4_sdio_res,
++	.num_resources = ARRAY_SIZE(a4_sdio_res),
++	.dev = {
++		.platform_data = &a4_sdio_pdata,
++	},
++};
++
++static int __init a4_sdio_register(void)
++{
++	setup_timer(&a4_storm_timer, a4_storm_check, 0);
++	mod_timer(&a4_storm_timer, jiffies + HZ);
++	return platform_device_register(&a4_sdio_dev);
++}
++device_initcall(a4_sdio_register);

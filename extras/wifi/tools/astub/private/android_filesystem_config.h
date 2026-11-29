@@ -1,0 +1,6 @@
+#define AID_ROOT 0
+#define AID_SYSTEM 1000
+#define AID_WIFI 1010
+#define AID_DHCP 1014
+#define AID_INET 3003
+#define AID_KEYSTORE 1017

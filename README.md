@@ -1,11 +1,39 @@
 # Android 2.3.7 on the iPhone 4 CDMA (iPhone3,3 / n92ap)
 
 Boots **Android 2.3.7 (Gingerbread) to the launcher** on an iPhone 4 CDMA,
-with a **working touchscreen** and a **root ADB shell over USB**. Everything runs from RAM: nothing is
-written to the phone's storage, and a hard reset (power + home) returns to
-iOS.
+with **Wi-Fi**, a **working touchscreen** and a **root ADB shell over USB**. Everything runs from RAM:
+nothing is written to the phone's storage, and a hard reset (power + home) returns to iOS.
 
-Kernel and Android userland come from the iDroid-based **T4** build for the
+## New: Wi-Fi build (default)
+
+`sudo ./boot.sh` now boots the **Wi-Fi build** (`boot/wifi` + `boot/initrd-wifi.bin`):
+
+- **Wi-Fi** (BCM4329 over SDIO, dhd driver + wpa_supplicant 0.6.10): scan, WPA/WPA2-PSK, DHCP, internet.
+  Join a network in Settings -> Wireless & networks -> Wi-Fi. Networks are forgotten on reboot (RAM-only).
+- **Our own kernel** built from source (iDroid 3.0.8 + rewrite of the T4 changes + SDHCI/Wi-Fi/USB work),
+  replacing the T4 binary kernel. Source diff: `extras/kernel/iphone4-kernel.patch`.
+- **All 512 MB of RAM** (the T4 setup told the kernel 256 MB, the iPod touch 4 amount).
+- **Power button turns the screen off/on** like a real phone (PMU backlight), **brightness slider works**
+  (tiny libc-free lights HAL `lights.apple.so`, source in `extras/wifi/lights/`).
+- **Fast boot: ~50 s from DFU to Android.** `boot/openiboot-dma.img3` is a 19-byte binary patch of the
+  archeYR openiboot (`extras/build/oib-dma-patch.py`): `sendfile` DMAs straight into place instead of a
+  byte-by-byte memcpy, so the 35 MB initrd uploads in ~1 s (~30 MB/s) instead of ~2 min.
+  `./boot.sh slow` uses the stock openiboot.
+- Soft keyboard fixed on first boot, trimmed initrd (no CJK IMEs / TTS voices).
+
+The Wi-Fi `nvram.txt` in the public initrd has a **placeholder MAC** (`02:1a:11:00:00:01`, locally
+administered). Put your own phone's Wi-Fi MAC in `system/etc/firmware/nvram.txt` (`macaddr=`) with
+`extras/build/cpio_add.py` if you want the real one, then rebuild `boot/wifi/stub.bin` with
+`T4_MEM_MB=512 T4_INITRD=boot/initrd-wifi.bin QUIET=1 python3 extras/build/build-t4stub.py boot/wifi/stub.bin`
+(the stub carries the initrd size). The firmware refuses to start Wi-Fi without some `macaddr`.
+
+Sources for this build: `extras/kernel/` (kernel patch + config), `extras/wifi/tools/` (wpa_supplicant
+patch/config/Android stubs, CSCAN scanner, init.rc, IME + screen scripts), `extras/wifi/lights/`,
+`extras/build/` (PMU tool, openiboot patches, initrd/stub tools).
+
+## Older builds
+
+The modes below use the iDroid-based **T4** kernel and userland for the
 iPod touch 4 (same A4 SoC, same 640x960 screen); this repo makes it boot on
 the n92ap with a small binary boot kit and openiboot.
 
@@ -13,10 +41,11 @@ the n92ap with a small binary boot kit and openiboot.
 
 | Works | Doesn't work (yet) |
 |---|---|
-| Kernel console on screen | Wi-Fi, Bluetooth, audio, storage (NAND) |
+| Kernel console on screen | Bluetooth, audio, storage (NAND) |
 | Android init, system_server, launcher | Cellular (CDMA modem has no driver) |
 | **Touchscreen** (multitouch) | GPU (SGX535 has no driver: software rendering) |
-| Root ADB over USB (`T4RAMADB01`) | 512 MB RAM (kernel is told 256 MB) |
+| Root ADB over USB (`T4RAMADB01`) | |
+| Wi-Fi, 512 MB RAM, screen off, brightness (Wi-Fi build) | |
 | Home / volume buttons | |
 | 320x480 display, 2x scaled, page flipping | |
 | Quiet boot (no colour checkpoints, no debug bar) | |
@@ -39,13 +68,14 @@ GPU, so the UI is software-rendered (that's why the default renders at 320x480).
 2. Run:
 
    ```sh
-   ./boot.sh            # default: 320x480 + touch
+   ./boot.sh            # default: Wi-Fi build (320x480, touch, Wi-Fi, 512 MB)
+   ./boot.sh lowres     # older T4 kernel, 320x480 + touch
    ./boot.sh quiet      # 640x960, stock T4 initrd (no touch)
    ./boot.sh colour     # 640x960 with colour checkpoints (debugging early boot)
    ```
 
    It exploits the boot ROM (limera1n), loads a patched iBSS and openiboot,
-   uploads kernel + 47 MB initrd (a few minutes) and jumps to the kernel.
+   uploads kernel + initrd (about a second with openiboot-dma; `slow` = a few minutes) and jumps to the kernel.
 3. The screen shows kernel text, the Android logo, then the home screen
    (`colour` mode first shows solid colour checkpoints, ending olive).
 4. Get a shell:
