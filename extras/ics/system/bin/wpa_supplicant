@@ -1,0 +1,10 @@
+#!/sbin/busybox sh
+# ICS wifi HAL forces "ctrl_interface=eth0" into the conf before every start but
+# connects to /data/system/wpa_supplicant/eth0. Point the (static 0.6.10) supplicant
+# at that dir, group wifi (1010, numeric for musl), then run it.
+C=/data/misc/wifi/wpa_supplicant.conf
+if [ -f $C ]; then
+    /sbin/busybox sed -i 's|^ctrl_interface=.*|ctrl_interface=DIR=/data/system/wpa_supplicant GROUP=1010|' $C
+    /sbin/busybox chown 1000:1010 $C; /sbin/busybox chmod 660 $C
+fi
+exec /system/bin/wpa_supplicant-a4 "$@"

@@ -10,7 +10,7 @@ while read b <&3; do
     if [ "$b" -eq 0 ]; then
         /sbin/pmutool w 0x68 0 >/dev/null
     else
-        l=$(( b * 2047 / 255 ))
+        l=$(( 300 + b * 1747 / 255 ))   # floor 300: Android min (20) stays visible
         /sbin/pmutool w 0x66 $(( l >> 3 )) >/dev/null
         /sbin/pmutool w 0x67 $(( l & 7 )) >/dev/null
         /sbin/pmutool w 0x68 0x15 >/dev/null

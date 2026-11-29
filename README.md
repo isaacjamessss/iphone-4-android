@@ -1,10 +1,20 @@
-# Android 2.3.7 on the iPhone 4 CDMA (iPhone3,3 / n92ap)
+# Android 2.3.7 and 4.0.2 on the iPhone 4 CDMA (iPhone3,3 / n92ap)
 
 Boots **Android 2.3.7 (Gingerbread) to the launcher** on an iPhone 4 CDMA,
 with **Wi-Fi**, a **working touchscreen** and a **root ADB shell over USB**. Everything runs from RAM:
 nothing is written to the phone's storage, and a hard reset (power + home) returns to iOS.
 
-## New: Wi-Fi build (default)
+## New: Android 4.0.2 Ice Cream Sandwich
+
+`sudo ./boot.sh ics` boots **Android 4.0.2** (`boot/initrd-ics.bin` + `boot/ics/stub.bin`, same kernel as the
+Wi-Fi build). System = Android SDK Platform 4.0 r2 `armeabi-v7a` system image.
+
+- Works: **Wi-Fi**, Home/Power buttons, on-screen **Back/Home/Recents** nav bar, **brightness slider**,
+  **screen off** on power, **battery %** from the PMU, Dalvik **JIT**. Boots in about a minute from DFU.
+- Not working: sound, camera, GPS, cellular.
+- Same placeholder Wi-Fi MAC as below. Port notes and sources: `extras/ics/` (see its README).
+
+## Wi-Fi build (default, Android 2.3.7)
 
 `sudo ./boot.sh` now boots the **Wi-Fi build** (`boot/wifi` + `boot/initrd-wifi.bin`):
 
