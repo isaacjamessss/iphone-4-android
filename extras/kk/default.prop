@@ -1,0 +1,14 @@
+ro.secure=0
+ro.debuggable=1
+ro.allow.mock.location=1
+persist.sys.usb.config=adb
+ro.kernel.qemu=0
+ro.sf.lcd_density=160
+dalvik.vm.heapstartsize=5m
+dalvik.vm.heapgrowthlimit=48m
+dalvik.vm.heapsize=128m
+dalvik.vm.execution-mode=int:jit
+ro.config.low_ram=true
+ro.setupwizard.mode=DISABLED
+qemu.hw.mainkeys=0
+af.resampler.quality=3

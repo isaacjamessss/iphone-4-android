@@ -4,6 +4,16 @@ Boots **Android 2.3.7 (Gingerbread) to the launcher** on an iPhone 4 CDMA,
 with **Wi-Fi**, a **working touchscreen** and a **root ADB shell over USB**. Everything runs from RAM:
 nothing is written to the phone's storage, and a hard reset (power + home) returns to iOS.
 
+## New (2026-11-29)
+
+- **Sound on ICS** (`./boot.sh`, now the default): speaker and headphones. Switch with the **Audio Output**
+  app (no automatic jack detection yet). Kernel driver `extras/kernel/t4-audio.c`, HAL + codec tool in `extras/sound/`.
+- **Android 4.4.2 KitKat** (`./boot.sh kk`): boots to the launcher; Home, brightness, screen off, music
+  library work. No sound or Wi-Fi yet. Notes: `extras/kk/README.md`.
+- **Mainline Linux 6.17** (`./boot.sh ml`): first bring-up kernel, base for the open SGX535 GPU driver.
+  Notes: `extras/mainline/README.md`.
+- Boot guide: `extras/docs/HOW-TO-BOOT.md`.
+
 ## New: Android 4.0.2 Ice Cream Sandwich
 
 `sudo ./boot.sh ics` boots **Android 4.0.2** (`boot/initrd-ics.bin` + `boot/ics/stub.bin`, same kernel as the
@@ -16,7 +26,7 @@ Wi-Fi build). System = Android SDK Platform 4.0 r2 `armeabi-v7a` system image.
 
 ## Wi-Fi build (default, Android 2.3.7)
 
-`sudo ./boot.sh` now boots the **Wi-Fi build** (`boot/wifi` + `boot/initrd-wifi.bin`):
+`sudo ./boot.sh gb` boots the **Wi-Fi build** (`boot/wifi` + `boot/initrd-wifi.bin`):
 
 - **Wi-Fi** (BCM4329 over SDIO, dhd driver + wpa_supplicant 0.6.10): scan, WPA/WPA2-PSK, DHCP, internet.
   Join a network in Settings -> Wireless & networks -> Wi-Fi. Networks are forgotten on reboot (RAM-only).

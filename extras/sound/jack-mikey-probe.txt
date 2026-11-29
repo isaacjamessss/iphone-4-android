@@ -1,0 +1,77 @@
+i2c timeout reg 0f
+mikey mode 34: 01 34 98 00 08 0f 00 52 ff ff 00 01 05 00 00 00
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+mikey mode 36: 7f 7f 7f 7f 7f 7f 1f 52 ff ff 00 01 05 00 00 00
+  0.0s mikey 00: 7f -> 01
+  0.0s mikey 01: 7f -> 34
+  0.0s mikey 02: 7f -> 98
+  0.0s mikey 03: 7f -> 00
+  0.0s mikey 04: 7f -> 08
+  0.0s mikey 05: 7f -> 1f
+  0.0s mikey 06: 1f -> 00
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+mikey mode 3c: 01 3c 98 00 08 1f 00 52 ff ff 00 01 05 00 00 00
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+i2c timeout reg 0f
+mikey mode 36: 01 36 98 00 08 1f 00 52 ff ff 00 01 05 00 00 00

@@ -10,3 +10,4 @@ ro.setupwizard.mode=DISABLED
 persist.sys.usb.config=adb
 ro.allow.mock.location=1
 qemu.hw.mainkeys=0
+af.resampler.quality=3

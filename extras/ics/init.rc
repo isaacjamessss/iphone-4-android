@@ -141,7 +141,7 @@ service debuggerd /system/bin/debuggerd
     class android
 
 # Empty vold fstab: no volumes, block devices or external storage configured.
-service vold /system/bin/vold
+service vold /sbin/fakevold
     class android
     socket vold stream 0660 root mount
 
@@ -261,5 +261,18 @@ on property:sys.usb.config=adb
 
 # Real battery: PMU voltage/USB -> fake /sys/class/power_supply + fake uevent (sbin/t4-battery.sh).
 service t4-battery /sbin/busybox sh /sbin/t4-battery.sh
+    class android
+    user root
+
+# iPhone 4 sound: codec + I2S0 bring-up, speaker route (headphones: t4-audio-route.sh hp).
+# NOTE: no jack daemon - GPIO 0x2c turned out to be the baseband reset_det line, not the headphone jack.
+# Real headset sense = Mikey CD3282 (i2c 0x39, IRQ via PMU GPIO8); TODO.
+service t4-audio /sbin/busybox sh /sbin/t4-audio-init.sh spk
+    class android
+    user root
+    oneshot
+
+# helper for the "Audio Output" app (speaker / headphones buttons): FIFO /dev/t4-audio-ctl
+service t4-audio-ctl /sbin/busybox sh /sbin/t4-audio-ctl.sh
     class android
     user root

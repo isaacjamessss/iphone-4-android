@@ -1,0 +1,12 @@
+#!/bin/busybox sh
+# Minimal initramfs for the mainline (6.17 n90) bring-up: banner on screen, shell on USB serial (/dev/ttyGS0).
+B=/bin/busybox
+$B mount -t proc proc /proc
+$B mount -t sysfs sysfs /sys
+$B mount -t devtmpfs devtmpfs /dev 2>/dev/null
+echo "=== iPhone 4 mainline $(cat /proc/version | $B cut -d' ' -f3) - USB serial shell on ttyGS0 ===" > /dev/tty0
+cat /proc/cmdline > /dev/tty0
+while true; do
+    [ -c /dev/ttyGS0 ] && $B setsid $B sh -i < /dev/ttyGS0 > /dev/ttyGS0 2>&1
+    $B sleep 1
+done

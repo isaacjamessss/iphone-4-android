@@ -22,7 +22,15 @@ KERNEL_SRC = 0x44000000          # zImage entry word hardcodes 0x44000000!
 KERNEL = 0x44000000              # jump target = the zImage entry
 KERNEL_LEN = 0x1493BC
 KERNEL_MAGIC = 0xE51FF004
-INITRD = 0x09000000
+ENTRY_OFF = 0x20
+# Mainline (n90 6.x) zImage: T4_KERNEL_ADDR=0x02000000 (low RAM alias: AUTO_ZRELADDR derives PHYS_OFFSET from the
+# load address and the DT says RAM is at 0), entered at +0, first word 0xE1A00000 (mov r0,r0).
+if os.environ.get("T4_KERNEL_ADDR"):
+    KERNEL = KERNEL_SRC = int(os.environ["T4_KERNEL_ADDR"], 0)   # no copy needed: src == dst
+    ENTRY_OFF = int(os.environ.get("T4_KERNEL_ENTRY_OFF", "0"), 0)
+    KERNEL_MAGIC = int(os.environ.get("T4_KERNEL_MAGIC", "0xE1A00000"), 0)
+    KERNEL_LEN = 4
+INITRD = int(os.environ.get("T4_INITRD_ADDR", "0x09000000"), 0)   # 0x10000000 = above the framebuffer (big initrds)
 INITRD_SIZE = 0x02C5AD75        # stock t4-initrd.bin (gzip) length
 RD_KB = 0x14481                 # its uncompressed size in KB
 # T4_INITRD=/path/to/initrd.bin builds the ATAGs for a different initrd
@@ -32,7 +40,11 @@ if os.environ.get("T4_INITRD"):
     import gzip as _gz
     _d = open(os.environ["T4_INITRD"], "rb").read()
     INITRD_SIZE = len(_d)
-    RD_KB = (len(_gz.decompress(_d)) + 1023) // 1024
+    if _d[:6] == b"\xfd7zXZ\x00":   # xz initramfs (CONFIG_RD_XZ)
+        import lzma as _lz
+        RD_KB = (len(_lz.decompress(_d)) + 1023) // 1024
+    else:
+        RD_KB = (len(_gz.decompress(_d)) + 1023) // 1024
 # T4_MEM_MB=512: iPhone 4 has 512 MB (DRAM 0x40000000, mirrored at phys 0; verified
 # 0x18000000 != 0x08000000 and == 0x58000000). Default 256 = iPod touch 4 (T4 origin).
 MEM_SIZE = int(os.environ.get("T4_MEM_MB", "256")) << 20
@@ -69,7 +81,7 @@ def build():
     values = [FB, FB_FILL_END, MAGENTA, KERNEL_SRC, KERNEL, KERNEL_LEN,
               KERNEL_MAGIC, RED, GREEN, DELAY, atag_addr,
               atag_addr + len(atags), MACHINE,
-              KERNEL + 0x20,  # entry = after the ARM vector table
+              KERNEL + ENTRY_OFF,  # entry = after the ARM vector table (iDroid); +0 for mainline zImage
                                # (vectors at +0..+0x1F are hang-stubs;
                                #  the real code starts with `b` at +0x20)
               REC, STB1]
