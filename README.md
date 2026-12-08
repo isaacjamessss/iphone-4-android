@@ -4,6 +4,13 @@ Boots **Android 2.3.7 (Gingerbread) to the launcher** on an iPhone 4 CDMA,
 with **Wi-Fi**, a **working touchscreen** and a **root ADB shell over USB**. Everything runs from RAM:
 nothing is written to the phone's storage, and a hard reset (power + home) returns to iOS.
 
+## Separate build: Android installed on the NAND (2026-12-07)
+
+[`nand-build/`](nand-build/) installs Android 4.0 **on the phone's own storage** next to iOS (apps and
+settings are kept) and adds an iOS app that boots it **without a computer**. It has its own instructions
+in [`nand-build/README.md`](nand-build/README.md); nothing below applies to it, and nothing in it changes
+the RAM builds described here.
+
 ## New (2026-11-29)
 
 - **Sound on ICS** (`./boot.sh`, now the default): speaker and headphones. Switch with the **Audio Output**

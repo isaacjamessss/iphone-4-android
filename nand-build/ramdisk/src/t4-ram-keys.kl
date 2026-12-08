@@ -1,0 +1,12 @@
+# T4 physical buttons (t4-keys.c). Short presses are emitted on release; a long press
+# (>800 ms) is a key held until release (kernel 2026-12-07).
+# Home: short 28 = HOME, held 102 = BACK (no nav bar: qemu.hw.mainkeys=1), double tap 148 = APP_SWITCH.
+# Power: short 1 = POWER (sleep/wake), held 139 = POWER (long-press = power menu).
+key 28 HOME WAKE
+key 102 BACK WAKE
+key 1 POWER WAKE
+key 139 POWER WAKE
+key 115 VOLUME_UP
+key 114 VOLUME_DOWN
+# Home double tap (t4-keys.c KEY_PROG1)
+key 148 APP_SWITCH

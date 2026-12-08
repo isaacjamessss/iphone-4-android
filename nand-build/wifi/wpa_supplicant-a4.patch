@@ -1,0 +1,94 @@
+--- wpa_supplicant/src/drivers/driver_wext.c	2026-11-28 15:00:44.675000000 -0600
++++ wpa_supplicant/src/drivers/driver_wext.c	2026-11-28 15:55:56.960666294 -0600
+@@ -22,6 +22,7 @@
+ #include <sys/ioctl.h>
+ #include <net/if_arp.h>
+ #include <net/if.h>
++#include <linux/sockios.h>
+ 
+ #include "wireless_copy.h"
+ #include "common.h"
+@@ -2211,6 +2212,65 @@
+ }
+ 
+ 
++/* iPhone 4 (bcm4329 dhd + Apple minioctl firmware): the driver's
++ * SIOCSIWAUTH cipher path dies on a missing iovar before it sets "wsec",
++ * so the join goes out unencrypted. Set wsec / wpa_auth directly through
++ * dhd's SIOCDEVPRIVATE wl ioctl passthrough right before the join. */
++struct a4_wl_ioctl {
++	unsigned int cmd;
++	void *buf;
++	unsigned int len;
++	unsigned char set;
++	unsigned int used;
++	unsigned int needed;
++};
++
++static int a4_wl_set_int(struct wpa_driver_wext_data *drv, unsigned int cmd, int val)
++{
++	struct ifreq ifr;
++	struct a4_wl_ioctl ioc;
++	int v = val;
++
++	os_memset(&ifr, 0, sizeof(ifr));
++	os_memset(&ioc, 0, sizeof(ioc));
++	os_strlcpy(ifr.ifr_name, drv->ifname, IFNAMSIZ);
++	ioc.cmd = cmd;
++	ioc.buf = &v;
++	ioc.len = sizeof(v);
++	ioc.set = 1;
++	ifr.ifr_data = (void *) &ioc;
++	if (ioctl(drv->ioctl_sock, SIOCDEVPRIVATE, &ifr) < 0) {
++		wpa_printf(MSG_ERROR, "A4: wl ioctl %u = 0x%x failed: %s", cmd, val, strerror(errno));
++		return -1;
++	}
++	wpa_printf(MSG_DEBUG, "A4: wl ioctl %u = 0x%x ok", cmd, val);
++	return 0;
++}
++
++static void a4_bcm_set_security(struct wpa_driver_wext_data *drv,
++				struct wpa_driver_associate_params *params)
++{
++	int wsec = 0, wpa_auth = 0;
++	int c[2], i;
++
++	c[0] = params->pairwise_suite;
++	c[1] = params->group_suite;
++	for (i = 0; i < 2; i++) {
++		if (c[i] == CIPHER_CCMP) wsec |= 0x4;
++		else if (c[i] == CIPHER_TKIP) wsec |= 0x2;
++		else if (c[i] == CIPHER_WEP40 || c[i] == CIPHER_WEP104) wsec |= 0x1;
++	}
++	if (params->wpa_ie_len && params->wpa_ie) {
++		int rsn = params->wpa_ie[0] == WLAN_EID_RSN;
++		if (params->key_mgmt_suite == KEY_MGMT_PSK)
++			wpa_auth = rsn ? 0x80 : 0x04;	/* WPA2_AUTH_PSK : WPA_AUTH_PSK */
++		else if (params->key_mgmt_suite == KEY_MGMT_802_1X)
++			wpa_auth = rsn ? 0x40 : 0x02;	/* WPA2_AUTH_UNSPECIFIED : WPA_AUTH_UNSPECIFIED */
++	}
++	a4_wl_set_int(drv, 134 /* WLC_SET_WSEC */, wsec);
++	a4_wl_set_int(drv, 165 /* WLC_SET_WPA_AUTH */, wpa_auth);
++}
++
+ int wpa_driver_wext_associate(void *priv,
+ 			      struct wpa_driver_associate_params *params)
+ {
+@@ -2310,6 +2370,7 @@
+ #endif /* CONFIG_IEEE80211W */
+ 	if (params->freq && wpa_driver_wext_set_freq(drv, params->freq) < 0)
+ 		ret = -1;
++	a4_bcm_set_security(drv, params);
+ 	if (wpa_driver_wext_set_ssid(drv, params->ssid, params->ssid_len) < 0)
+ 		ret = -1;
+ 	if (params->bssid &&
+--- wpa_supplicant/Makefile	2026-11-28 15:00:44.609000000 -0600
++++ wpa_supplicant/Makefile	2026-11-28 15:01:56.083987266 -0600
+@@ -14,6 +14,7 @@
+ CFLAGS += -I../src/utils
+ CFLAGS += -I../src/common
+ CFLAGS += -I../src/rsn_supp
++CFLAGS += -DANDROID -D__user= -I. -Iastub -Wno-error -Wno-int-conversion -Wno-incompatible-pointer-types -Wno-implicit-function-declaration -Wno-implicit-int
+ 
+ ALL=wpa_supplicant wpa_passphrase wpa_cli
+ 

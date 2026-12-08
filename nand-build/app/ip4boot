@@ -1,0 +1,19 @@
+#!/bin/sh
+# ip4boot -- leave iOS 6.1.3 for Linux / Android on this iPhone 4 (n92ap), no computer.
+# kloader starts the patched iBEC (/var/root/ip4/iBEC.upgrade), which loads /kernelcache,
+# /ramdisk (= the initrd), /devicetree and /applelogo from System and starts Linux.
+# When the screen goes dark: wait 3-5 s, then press Home once.  A failed load leaves the
+# phone in iBEC recovery: hold Power+Home -> iOS (nothing was written).
+K=/var/root/ip4
+case "${1:-boot}" in
+    boot)
+        for f in /kernelcache /ramdisk /devicetree $K/kloader $K/iBEC.upgrade; do
+            [ -s $f ] || { echo "$f is missing"; exit 1; }
+        done
+        sync; sync
+        echo "Starting kloader. When the screen goes DARK: wait 3-5 seconds, then press Home once."
+        cd $K && rm -f kl.log
+        sh -c "trap '' HUP PIPE TERM; exec ./kloader ./iBEC.upgrade > $K/kl.log 2>&1" </dev/null >/dev/null 2>&1 &
+        sleep 1 ;;
+    *) sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

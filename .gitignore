@@ -1,3 +1,7 @@
 __pycache__/
 /logs/
 core
+/nand-build/install/
+/nand-build/app-boot/work/
+/nand-build/app-boot/out/
+/nand-build/images/*.sfs

@@ -1,0 +1,2 @@
+3f971a676096c37472aec5e139b2720245e509e1 Fix compile with non existant #endif in plat-samsung/clocks.c
+origin	https://github.com/iDroid-Project/iDroid-kernel.git (fetch)

@@ -1,0 +1,24 @@
+--- a/wpa_supplicant/wpa_supplicant.c
++++ b/wpa_supplicant/wpa_supplicant.c
+@@ -501,8 +501,19 @@
+ 	wpa_supplicant_dbus_notify_state_change(wpa_s, state,
+ 						wpa_s->wpa_state);
+ #ifdef ANDROID
+-	wpa_msg(wpa_s, MSG_INFO, WPA_EVENT_STATE_CHANGE "id=%d state=%d BSSID=" MACSTR,
+-		network_id, reported_state, MAC2STR(wpa_s->pending_bssid));
++	{
++		/* T4_ICS_STATES: ICS (wpa_supplicant 0.8) SupplicantState numbering; the 0.6 numbers
++		 * made ICS read INACTIVE (1) as INTERFACE_DISABLED and stop the driver (2026-12-07).
++		 * Build with -DT4_ICS_STATES for ICS only: Gingerbread expects the 0.6 numbers. */
++		int rs = reported_state;
++#ifdef T4_ICS_STATES
++		static const int ics[] = { 0, 2, 3, 5, 6, 7, 8, 9, 10 };
++		if (rs >= 0 && rs < (int) (sizeof(ics) / sizeof(ics[0])))
++			rs = ics[rs];
++#endif
++		wpa_msg(wpa_s, MSG_INFO, WPA_EVENT_STATE_CHANGE "id=%d state=%d BSSID=" MACSTR,
++			network_id, rs, MAC2STR(wpa_s->pending_bssid));
++	}
+ #endif
+ 
+ 	if (state == WPA_COMPLETED && wpa_s->new_connection) {
